@@ -1,0 +1,67 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
+}
+
+group = "dev.metalrt"
+version = "1.0.0+26.3"
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+repositories {
+    maven { url = "https://api.modrinth.com/maven" }
+}
+
+dependencies {
+    minecraft "com.mojang:minecraft:26.3"
+    implementation "net.fabricmc:fabric-loader:0.20.1"
+    implementation "net.fabricmc.fabric-api:fabric-api:0.170.0+26.3"
+    // version id, not "v2.1.1": that number names both the 26.3 and the 26.4 build
+    implementation "maven.modrinth:metalrender:KdJUCh3A"
+    compileOnly "maven.modrinth:modmenu:21.0.3"
+    runtimeOnly "maven.modrinth:modmenu:21.0.3"
+}
+
+def nativeDir = layout.buildDirectory.dir('natives')
+
+// The shader is also compiled at runtime; this offline pass only fails the build early on errors.
+tasks.register('checkShaders', Exec) {
+    inputs.file 'src/main/native/rt.metal'
+    outputs.file nativeDir.map { it.file('check/rt.air') }
+    doFirst { nativeDir.get().dir('check').asFile.mkdirs() }
+    commandLine 'xcrun', '--sdk', 'macosx', 'metal', '-std=metal4.1', '-Werror', '-c', 'src/main/native/rt.metal',
+            '-o', nativeDir.get().file('check/rt.air').asFile.path
+}
+
+tasks.register('compileNative', Exec) {
+    inputs.file 'src/main/native/metalrt.mm'
+    outputs.file nativeDir.map { it.file('jar/libmetalrt.dylib') }
+    def jdk = javaToolchains.compilerFor(java.toolchain).get().metadata.installationPath.asFile.path
+    doFirst { nativeDir.get().dir('jar').asFile.mkdirs() }
+    commandLine 'xcrun', '--sdk', 'macosx', 'clang++', '-arch', 'arm64', '-mmacosx-version-min=26.0', '-std=c++17',
+            '-fobjc-arc', '-O2', '-Wall', '-dynamiclib', "-I$jdk/include", "-I$jdk/include/darwin",
+            '-framework', 'Metal', '-framework', 'Foundation', 'src/main/native/metalrt.mm',
+            '-o', nativeDir.get().file('jar/libmetalrt.dylib').asFile.path
+}
+
+processResources {
+    dependsOn 'checkShaders'
+    from(tasks.named('compileNative'))
+    from('src/main/native/rt.metal')
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') { expand version: project.version }
+}
+
+loom.runs.configureEach {
+    vmArg "--enable-native-access=ALL-UNNAMED"
+}
+
+// In-game check: ./gradlew runClientGameTest (screenshots land in build/run/clientGameTest)
+fabricApi {
+    configureTests {
+        createSourceSet = true
+        modId = "metalrt-test"
+        enableGameTests = false
+        enableClientGameTests = true
+        eula = false
+    }
+}

@@ -1,0 +1,7 @@
+.gradle/
+build/
+run/
+.DS_Store
+*.log
+*.mov
+/*.png

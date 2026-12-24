@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "metalrt",
+  "version": "${version}",
+  "name": "MetalRT",
+  "description": "Metal ray tracing for MetalRender.",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.metalrt.MetalRT"],
+    "modmenu": ["dev.metalrt.ModMenuCompat"]
+  },
+  "mixins": ["metalrt.mixins.json"],
+  "depends": {
+    "minecraft": "~26.3",
+    "fabricloader": ">=0.20.1",
+    "fabric-api": "*",
+    "metalrender": ">=2.1.1"
+  },
+  "suggests": { "modmenu": "*" }
+}

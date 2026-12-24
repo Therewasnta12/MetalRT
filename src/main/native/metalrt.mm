@@ -1,0 +1,402 @@
+// Ray tracing passes, run between MetalRender's world rendering and its hand/GUI rendering.
+#include <atomic>
+#import <Metal/Metal.h>
+#include <jni.h>
+#include <vector>
+#include <unordered_map>
+#include <cstring>
+
+static id<MTLDevice> gDevice;
+static id<MTLCommandQueue> gQueue;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipes;
+// Orders our queue against MetalRender's Metal 4 queue without stalling the CPU.
+static id<MTLSharedEvent> gEvent;
+static uint64_t gEventValue = 0;
+
+static id<MTLAccelerationStructure> gAccel;
+static id<MTLBuffer> gQuads;
+static std::vector<float> gPendingVerts;
+static std::vector<uint32_t> gPendingQuads;
+// per section: key (2), version, first quad, quad count, offset from the scene origin (3 floats)
+static std::vector<int32_t> gPendingSections;
+struct Blas {
+    int32_t version;
+    id<MTLAccelerationStructure> accel;
+};
+static std::unordered_map<uint64_t, Blas> gSections;
+static NSArray<id<MTLAccelerationStructure>> *gUsed;  // everything the instance structure points at
+static bool gPending = false;
+
+// Metal 4 objects for tracing. Nothing is tracked or retained for us, so each frame in flight keeps its own.
+struct Frame {
+    id<MTL4CommandAllocator> allocator;
+    id<MTL4CommandBuffer> cb;
+    id<MTLBuffer> constants;  // uniforms at 0, then one int per pass constant
+    id<MTLResidencySet> resident;
+    NSArray *keep;
+    uint64_t done;
+};
+static Frame gFrames[3];
+static int gFrame = 0;
+static id<MTLSharedEvent> gFrameDone;
+static uint64_t gFrameValue = 0;
+static id<MTL4ArgumentTable> gTable;
+static const int kConstants[] = {0, 1, 2, 4, 8, 16};
+static std::atomic<float> gGpuMs{0};
+static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
+
+// gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
+static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
+static int gIdx = 0;
+
+static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    return [gDevice newTextureWithDescriptor:d];
+}
+
+static NSString *setup(id<MTLDevice> device, NSString *source) {
+    if (![device supportsRaytracing]) return @"this GPU does not support Metal ray tracing";
+    NSError *err = nil;
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);  // Metal 4.1
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:opts error:&err];
+    if (!library) return err.localizedDescription;
+    gPipes = [NSMutableDictionary new];
+    for (NSString *name in library.functionNames) {
+        id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&err];
+        if (!p) return err.localizedDescription;
+        gPipes[name] = p;
+    }
+    gQueue = [device newCommandQueue];
+    gEvent = [device newSharedEvent];
+    if (!gQueue || !gEvent) return @"could not create a command queue";
+    MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
+    table.maxBufferBindCount = 5;
+    table.maxTextureBindCount = 8;
+    gTable = [device newArgumentTableWithDescriptor:table error:&err];
+    if (!gTable) return err.localizedDescription;
+    for (Frame &f : gFrames) {
+        f.allocator = [device newCommandAllocator];
+        f.cb = [device newCommandBuffer];
+        f.constants = [device newBufferWithLength:512 + 16 * 6 options:MTLResourceStorageModeShared];
+        f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+        if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
+        for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 512))[i * 4] = kConstants[i];
+    }
+    gFrameDone = [device newSharedEvent];
+    gDevice = device;
+    return nil;
+}
+
+// Built with the classic API: M1 and M2 refuse Metal 4 structure builds, but their Metal 4 queue can trace these.
+// One structure per chunk section, so a change only rebuilds that section, plus a small instance structure over them.
+static void buildScene(id<MTLCommandBuffer> cb) {
+    gPending = false;
+    gAccel = nil;  // command buffers in flight keep their own references
+    gQuads = nil;
+    gUsed = nil;
+    size_t count = gPendingSections.size() / 8;
+    if (!count) {
+        gSections.clear();
+        return;
+    }
+
+    std::unordered_map<uint64_t, Blas> next;
+    NSMutableArray<id<MTLAccelerationStructure>> *used = [NSMutableArray new];
+    std::vector<MTLAccelerationStructureUserIDInstanceDescriptor> instances;
+    NSMutableArray<MTLPrimitiveAccelerationStructureDescriptor *> *descs = [NSMutableArray new];
+    NSMutableArray<id<MTLAccelerationStructure>> *targets = [NSMutableArray new];
+    std::vector<NSUInteger> offsets;
+    NSUInteger scratchSize = 0, maxQuads = 0;
+    for (size_t i = 0; i < count; i++) maxQuads = MAX(maxQuads, (NSUInteger)gPendingSections[i * 8 + 4]);
+
+    id<MTLBuffer> indices = [gDevice newBufferWithLength:maxQuads * 24 options:MTLResourceStorageModeShared];
+    if (!indices) return;
+    uint32_t *ix = (uint32_t *)indices.contents;
+    for (uint32_t q = 0; q < maxQuads; q++) {
+        uint32_t v = q * 4, pattern[6] = {v, v + 1, v + 2, v, v + 2, v + 3};
+        memcpy(ix + q * 6, pattern, sizeof(pattern));
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const int32_t *s = &gPendingSections[i * 8];
+        uint64_t key = (uint64_t)(uint32_t)s[0] << 32 | (uint32_t)s[1];
+        NSUInteger first = s[3], quads = s[4];
+        auto old = gSections.find(key);
+        id<MTLAccelerationStructure> accel = old != gSections.end() && old->second.version == s[2] ? old->second.accel : nil;
+        if (!accel) {
+            id<MTLBuffer> verts = [gDevice newBufferWithBytes:gPendingVerts.data() + first * 12 length:quads * 48 options:MTLResourceStorageModeShared];
+            MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            geo.vertexBuffer = verts;
+            geo.vertexStride = 12;
+            geo.indexBuffer = indices;
+            geo.indexType = MTLIndexTypeUInt32;
+            geo.triangleCount = quads * 2;
+            geo.opaque = YES;
+            MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+            desc.geometryDescriptors = @[ geo ];
+            MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:desc];
+            accel = [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+            if (!verts || !accel) return;
+            [descs addObject:desc];
+            [targets addObject:accel];
+            offsets.push_back(scratchSize);
+            scratchSize += (sizes.buildScratchBufferSize + 255) & ~(NSUInteger)255;
+        }
+        next[key] = {s[2], accel};
+
+        MTLAccelerationStructureUserIDInstanceDescriptor inst = {};
+        for (int c = 0; c < 3; c++) inst.transformationMatrix.columns[c].elements[c] = 1;
+        memcpy(&inst.transformationMatrix.columns[3], s + 5, 12);
+        inst.options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+        inst.mask = 0xFF;
+        inst.accelerationStructureIndex = (uint32_t)used.count;
+        inst.userID = (uint32_t)first;  // where this section's quad data starts
+        instances.push_back(inst);
+        [used addObject:accel];
+    }
+
+    MTLInstanceAccelerationStructureDescriptor *top = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    top.instancedAccelerationStructures = used;
+    top.instanceCount = instances.size();
+    top.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
+    top.instanceDescriptorStride = sizeof(instances[0]);
+    top.instanceDescriptorBuffer = [gDevice newBufferWithBytes:instances.data() length:instances.size() * sizeof(instances[0]) options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:top];
+    id<MTLAccelerationStructure> accel = [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> topScratch = [gDevice newBufferWithLength:sizes.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> scratch = [gDevice newBufferWithLength:MAX(scratchSize, (NSUInteger)256) options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> data = [gDevice newBufferWithBytes:gPendingQuads.data() length:gPendingQuads.size() * 4 options:MTLResourceStorageModeShared];
+    if (!accel || !topScratch || !scratch || !data) return;
+
+    if (targets.count) {
+        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+        for (NSUInteger i = 0; i < targets.count; i++)
+            [enc buildAccelerationStructure:targets[i] descriptor:descs[i] scratchBuffer:scratch scratchBufferOffset:offsets[i]];
+        [enc endEncoding];
+    }
+    id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+    [enc buildAccelerationStructure:accel descriptor:top scratchBuffer:topScratch scratchBufferOffset:0];
+    [enc endEncoding];
+    gSections = std::move(next);
+    gUsed = used;
+    gAccel = accel;
+    gQuads = data;
+}
+
+// Entities move every frame, so they get a small structure of their own that only sun rays look at.
+static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
+    std::vector<float> verts = gEntityVerts;
+    if (verts.empty()) verts.assign(12, 0.0f);  // one degenerate quad: nothing to hit
+    size_t quads = verts.size() / 12;
+    std::vector<uint32_t> indices;
+    for (uint32_t q = 0; q < quads; q++) {
+        uint32_t v = q * 4;
+        indices.insert(indices.end(), {v, v + 1, v + 2, v, v + 2, v + 3});
+    }
+    MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geo.vertexBuffer = [gDevice newBufferWithBytes:verts.data() length:verts.size() * 4 options:MTLResourceStorageModeShared];
+    geo.vertexStride = 12;
+    geo.indexBuffer = [gDevice newBufferWithBytes:indices.data() length:indices.size() * 4 options:MTLResourceStorageModeShared];
+    geo.indexType = MTLIndexTypeUInt32;
+    geo.triangleCount = quads * 2;
+    geo.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ geo ];
+    MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> accel = [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [gDevice newBufferWithLength:sizes.buildScratchBufferSize options:MTLResourceStorageModePrivate];
+    id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+    [enc buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+    [enc endEncoding];
+    return accel;
+}
+
+// Returns true when history is invalid.
+static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes) {
+    NSUInteger w = color.width, h = color.height;
+    NSUInteger rw = MAX(w / div, (NSUInteger)1), rh = MAX(h / div, (NSUInteger)1);
+    bool changed = !gColor || gColor.width != w || gColor.height != h || gColor.pixelFormat != color.pixelFormat ||
+                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh;
+    if (changed) {
+        gColor = makeTexture(color.pixelFormat, w, h);
+        gDepth = makeTexture(depth.pixelFormat, w, h);
+        gOut = makeTexture(color.pixelFormat, w, h);
+        for (int i = 0; i < 3; i++) {
+            gLight[i] = makeTexture(MTLPixelFormatRGBA16Float, rw, rh);
+            gRefl[i] = makeTexture(MTLPixelFormatRGBA16Float, rw, rh);
+        }
+        for (int i = 0; i < 2; i++) {
+            gGeom[i] = makeTexture(MTLPixelFormatRGBA32Float, rw, rh);
+            gBloom[i] = makeTexture(MTLPixelFormatRGBA16Float, MAX(w / 4, (NSUInteger)1), MAX(h / 4, (NSUInteger)1));
+        }
+        gMat = makeTexture(MTLPixelFormatRGBA8Unorm, rw, rh);
+    }
+    if (!gShadow || gShadow.width != shadowRes) gShadow = makeTexture(MTLPixelFormatR32Float, shadowRes, shadowRes);
+    return changed;
+}
+
+// each pass reads what the one before wrote
+static void barrier(id<MTL4ComputeCommandEncoder> enc) {
+    [enc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit
+               beforeEncoderStages:MTLStageDispatch | MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<MTLTexture> sizeOf,
+                NSArray<id<MTLTexture>> *textures, int constant = 0) {
+    for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
+    int slot = 0;
+    while (slot < 5 && kConstants[slot] != constant) slot++;
+    [gTable setAddress:f.constants.gpuAddress + 512 + 16 * slot atIndex:2];
+    [enc setComputePipelineState:gPipes[name]];
+    [enc setArgumentTable:gTable];
+    [enc dispatchThreads:MTLSizeMake(sizeOf.width, sizeOf.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    barrier(enc);
+}
+
+static void copy(id<MTL4ComputeCommandEncoder> enc, NSArray<id<MTLTexture>> *from, NSArray<id<MTLTexture>> *to) {
+    for (NSUInteger i = 0; i < from.count; i++) [enc copyFromTexture:from[i] toTexture:to[i]];
+    barrier(enc);
+}
+
+#define JNI(name) Java_dev_metalrt_Native_##name
+
+extern "C" JNIEXPORT void JNICALL JNI(setScene)(JNIEnv *env, jclass, jobject verts, jobject quads, jint quadCount,
+                                              jobject sections, jint sectionCount) {
+    float *v = (float *)env->GetDirectBufferAddress(verts);
+    uint32_t *q = (uint32_t *)env->GetDirectBufferAddress(quads);
+    gPendingVerts.assign(v, v + (size_t)quadCount * 12);
+    gPendingQuads.assign(q, q + (size_t)quadCount * 2);
+    int32_t *s = (int32_t *)env->GetDirectBufferAddress(sections);
+    gPendingSections.assign(s, s + (size_t)sectionCount * 8);
+    gPending = true;
+}
+
+extern "C" JNIEXPORT void JNICALL JNI(setEntities)(JNIEnv *env, jclass, jobject verts, jint quadCount) {
+    float *v = (float *)env->GetDirectBufferAddress(verts);
+    gEntityVerts.assign(v, v + (size_t)quadCount * 12);
+}
+
+extern "C" JNIEXPORT jfloat JNICALL JNI(gpuMillis)(JNIEnv *, jclass) { return gGpuMs; }
+
+// Returns null on success, else a message.
+extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrContext, jlong colorHandle, jlong depthHandle,
+                                                 jobject uniforms, jint uniformBytes, jint div, jint shadowRes,
+                                                 jint denoise, jboolean bloom, jboolean aa, jstring shader) {
+    @autoreleasepool {
+        auto fail = [&](NSString *m) { return env->NewStringUTF(m.UTF8String); };
+        id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
+        id<MTLTexture> depth = (__bridge id<MTLTexture>)(void *)depthHandle;
+        if (!mrContext || !color || !depth) return fail(@"MetalRender has no render target");
+
+        // MetalRender 2.1.x MRContext starts with {device, queue, ...}. Checked by class name so a layout
+        // change in a newer MetalRender disables ray tracing instead of crashing.
+        void **slots = (void **)mrContext;
+        if (slots[0] != (__bridge void *)color.device) return fail(@"unsupported MetalRender version (context layout)");
+        id queue = (__bridge id)slots[1];
+        if (![NSStringFromClass([queue class]) isEqualToString:@"MRQueue"])
+            return fail(@"unsupported MetalRender version (queue)");
+        id<MTL4CommandQueue> frameQueue = [queue valueForKey:@"q4"];
+
+        if (!gDevice) {
+            const char *src = env->GetStringUTFChars(shader, nullptr);
+            NSString *error = setup(color.device, @(src));
+            env->ReleaseStringUTFChars(shader, src);
+            if (error) return fail(error);
+        }
+        bool fresh = resize(color, depth, div, shadowRes);
+
+        float u[128] = {0};
+        memcpy(u, env->GetDirectBufferAddress(uniforms), MIN((size_t)uniformBytes, sizeof(u)));
+        if (fresh) u[55] = 1;  // prevCamOff.w: drop history
+        int shadowMode = (int)u[73];  // p1.y
+
+        // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
+        id<MTLCommandBuffer> build = [gQueue commandBuffer];
+        if (gPending) buildScene(build);
+        if (!gAccel) {
+            [build commit];
+            return nullptr;
+        }
+        id<MTLAccelerationStructure> entities = buildEntities(build);
+        uint64_t built = ++gEventValue;
+        [build encodeSignalEvent:gEvent value:built];
+        [build commit];
+
+        Frame &f = gFrames[gFrame = (gFrame + 1) % 3];
+        if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:1000]) return fail(@"GPU stopped responding");
+        [f.allocator reset];
+        memcpy(f.constants.contents, u, sizeof(u));
+
+        gIdx ^= 1;
+        int cur = gIdx, old = gIdx ^ 1;
+        NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
+            gBloom[1], gMat, gAccel, gQuads, entities ]];
+        for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
+        [keep addObjectsFromArray:@[ gGeom[0], gGeom[1] ]];
+        [keep addObjectsFromArray:gUsed];
+        f.keep = keep;
+        [f.resident removeAllAllocations];
+        for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
+        [f.resident addAllocation:f.constants];
+        [f.resident commit];
+
+        [f.cb beginCommandBufferWithAllocator:f.allocator];
+        [f.cb useResidencySet:f.resident];
+        id<MTL4ComputeCommandEncoder> enc = [f.cb computeCommandEncoder];
+        // wait for the world MetalRender has drawn earlier on this same queue
+        [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+        [gTable setAddress:f.constants.gpuAddress atIndex:0];
+        [gTable setResource:gAccel.gpuResourceID atBufferIndex:1];
+        [gTable setAddress:gQuads.gpuAddress atIndex:3];
+        [gTable setResource:entities.gpuResourceID atBufferIndex:4];
+
+        copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
+        if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
+        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor ]);
+        run(enc, f, @"temporalKernel", gMat,
+            @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur] ]);
+
+        // ping-pong through the raw and old slots so the history in `cur` stays unblurred
+        id<MTLTexture> l = gLight[cur], r = gRefl[cur];
+        for (int i = 0; i < denoise; i++) {
+            id<MTLTexture> ol = (i & 1) ? gLight[old] : gLight[2], orf = (i & 1) ? gRefl[old] : gRefl[2];
+            run(enc, f, @"denoiseKernel", gMat, @[ l, r, gGeom[cur], ol, orf ], 1 << i);
+            l = ol;
+            r = orf;
+        }
+        if (bloom) {
+            run(enc, f, @"brightKernel", gBloom[0], @[ gColor, r, gBloom[0], gGeom[cur] ]);
+            run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[0], gBloom[1] ], 0);
+            run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
+        }
+        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth ]);
+        if (aa) {  // gColor has been consumed, so it takes the smoothed picture
+            run(enc, f, @"fxaaKernel", gOut, @[ gOut, gColor ]);
+            copy(enc, @[ gColor ], @[ color ]);
+        } else {
+            copy(enc, @[ gOut ], @[ color ]);
+        }
+        // later MetalRender work (hand, GUI, present) waits for us
+        [enc barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll
+              visibilityOptions:MTL4VisibilityOptionDevice];
+        [enc endEncoding];
+        [f.cb endCommandBuffer];
+
+        MTL4CommitOptions *options = [MTL4CommitOptions new];
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+            if (done.error) fprintf(stderr, "MetalRT: %s\n", done.error.localizedDescription.UTF8String);
+            gGpuMs = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+        }];
+        [frameQueue waitForEvent:gEvent value:built];
+        id<MTL4CommandBuffer> cb = f.cb;
+        [frameQueue commit:&cb count:1 options:options];
+        f.done = ++gFrameValue;
+        [frameQueue signalEvent:gFrameDone value:f.done];
+        return nullptr;
+    }
+}

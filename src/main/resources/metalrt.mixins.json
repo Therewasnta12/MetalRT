@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.metalrt.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["BlobShadowMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
