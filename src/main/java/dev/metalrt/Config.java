@@ -55,8 +55,8 @@ final class Config {
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials");
 
         section = "Global illumination";
-        slider("lightBounces", "Light bounces", 0, 2, 1, "", "0 keeps only ambient occlusion.");
-        slider("rays", "Rays per pixel", 1, 4, 1, "", "Less noise, slower.");
+        slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion.");
+        slider("rays", "Rays per pixel", 1, 10, 1, "", "Less noise, slower.");
         slider("gi", "Bounce light strength", 0, 300, 100, "%", "");
         slider("sky", "Sky light strength", 0, 200, 40, "%", "");
         slider("emissive", "Glowing block strength", 0, 300, 100, "%", "Torches, lava, glowstone and so on.");
@@ -76,6 +76,7 @@ final class Config {
         toggle("reflections", "Reflections", true, "");
         toggle("water", "Water reflections", true, "Needs Reflections.");
         toggle("pbr", "PBR materials", true, "Roughness and metalness guessed per block; vanilla has no PBR textures.");
+        toggle("pbrPack", "PBR texture pack", false, "New textures and stronger materials for shiny and glowing blocks.");
         slider("reflStrength", "Reflection strength", 0, 200, 100, "%", "");
 
         section = "Water and effects";

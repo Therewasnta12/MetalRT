@@ -46,6 +46,7 @@ static std::atomic<float> gGpuMs{0};
 static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
 
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
+static id<MTLTexture> gWave[2], gField, gCount[2];  // water simulation, denoiser history length
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
 static int gIdx = 0;
 
@@ -74,16 +75,16 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
     table.maxBufferBindCount = 5;
-    table.maxTextureBindCount = 8;
+    table.maxTextureBindCount = 10;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
         f.allocator = [device newCommandAllocator];
         f.cb = [device newCommandBuffer];
-        f.constants = [device newBufferWithLength:512 + 16 * 6 options:MTLResourceStorageModeShared];
+        f.constants = [device newBufferWithLength:1024 + 16 * 6 options:MTLResourceStorageModeShared];
         f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
-        for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 512))[i * 4] = kConstants[i];
+        for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
     }
     gFrameDone = [device newSharedEvent];
     gDevice = device;
@@ -233,6 +234,11 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
             gBloom[i] = makeTexture(MTLPixelFormatRGBA16Float, MAX(w / 4, (NSUInteger)1), MAX(h / 4, (NSUInteger)1));
         }
         gMat = makeTexture(MTLPixelFormatRGBA8Unorm, rw, rh);
+        for (int i = 0; i < 2; i++) {
+            gCount[i] = makeTexture(MTLPixelFormatR16Float, rw, rh);
+            gWave[i] = makeTexture(MTLPixelFormatRGBA32Float, 512, 512);
+        }
+        gField = makeTexture(MTLPixelFormatRG16Float, 512, 512);
     }
     if (!gShadow || gShadow.width != shadowRes) gShadow = makeTexture(MTLPixelFormatR32Float, shadowRes, shadowRes);
     return changed;
@@ -250,7 +256,7 @@ static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<
     for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
     int slot = 0;
     while (slot < 5 && kConstants[slot] != constant) slot++;
-    [gTable setAddress:f.constants.gpuAddress + 512 + 16 * slot atIndex:2];
+    [gTable setAddress:f.constants.gpuAddress + 1024 + 16 * slot atIndex:2];
     [enc setComputePipelineState:gPipes[name]];
     [enc setArgumentTable:gTable];
     [enc dispatchThreads:MTLSizeMake(sizeOf.width, sizeOf.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -309,7 +315,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         }
         bool fresh = resize(color, depth, div, shadowRes);
 
-        float u[128] = {0};
+        float u[256] = {0};
         memcpy(u, env->GetDirectBufferAddress(uniforms), MIN((size_t)uniformBytes, sizeof(u)));
         if (fresh) u[55] = 1;  // prevCamOff.w: drop history
         int shadowMode = (int)u[73];  // p1.y
@@ -327,7 +333,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [build commit];
 
         Frame &f = gFrames[gFrame = (gFrame + 1) % 3];
-        if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:1000]) return fail(@"GPU stopped responding");
+        // maxed settings can be very slow: skip the effect for this frame rather than switching it off for good
+        if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:4000]) return nullptr;
         [f.allocator reset];
         memcpy(f.constants.contents, u, sizeof(u));
 
@@ -336,7 +343,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
             gBloom[1], gMat, gAccel, gQuads, entities ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
-        [keep addObjectsFromArray:@[ gGeom[0], gGeom[1] ]];
+        [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
         [keep addObjectsFromArray:gUsed];
         f.keep = keep;
         [f.resident removeAllAllocations];
@@ -356,10 +363,11 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [gTable setResource:entities.gpuResourceID atBufferIndex:4];
 
         copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
+        run(enc, f, @"waveKernel", gWave[0], @[ gWave[old], gWave[cur], gField ]);
         if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
-        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor ]);
+        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField ]);
         run(enc, f, @"temporalKernel", gMat,
-            @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur] ]);
+            @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur], gCount[old], gCount[cur] ]);
 
         // ping-pong through the raw and old slots so the history in `cur` stays unblurred
         id<MTLTexture> l = gLight[cur], r = gRefl[cur];
@@ -374,7 +382,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[0], gBloom[1] ], 0);
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
         }
-        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth ]);
+        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField ]);
         if (aa) {  // gColor has been consumed, so it takes the smoothed picture
             run(enc, f, @"fxaaKernel", gOut, @[ gOut, gColor ]);
             copy(enc, @[ gColor ], @[ color ]);

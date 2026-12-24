@@ -23,7 +23,14 @@ final class Materials {
         float rough = 0.9f, metal = 0;
         boolean weathered = name.contains("ore") || name.contains("oxidized") || name.contains("weathered")
                 || name.startsWith("raw_");
+        boolean pack = Config.on("pbrPack");
         if (water) rough = 0.03f;
+        else if (pack && !weathered && (name.contains("diamond_block") || name.contains("emerald_block")
+                || name.contains("lapis_block") || name.contains("redstone_block") || name.contains("amethyst_block")
+                || name.contains("quartz") || name.contains("obsidian") || name.contains("glazed") || name.contains("ice"))) {
+            rough = 0.04f;  // the pack's polished surfaces mirror sharply
+            if (name.endsWith("_block") && !name.contains("quartz")) metal = 0.45f;
+        }
         else if (!weathered && (name.contains("iron_block") || name.contains("gold_block") || name.contains("copper")
                 || name.contains("netherite_block"))) {
             rough = 0.08f;

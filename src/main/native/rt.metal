@@ -22,6 +22,9 @@ struct Uniforms {
     float4 p6;          // world wrap x, world wrap z, seconds, shadowMapExtent
     float4 p7;          // waves, caustics, god rays, leaf translucency
     float4 p8;          // emissive bloom, wave height
+    float4 p9;          // water grid: offset from camera, cells moved
+    float4 p10;         // water step seconds, sea level ray height, impulse count
+    float4 imp[12];     // swimmers: offset from camera, strength, radius
 };
 
 struct Quad {
@@ -184,14 +187,73 @@ static float waveHeight(float2 p, float t, float dist, int layers, thread float&
     return h + 0.3 * crash;
 }
 
-static float3 waveNormal(float2 p, float t, float dist, float strength) {
-    constexpr float e = 0.12;
-    float crash;
-    float h = waveHeight(p, t, dist, 5, crash);
-    float2 grad = float2(waveHeight(p + float2(e, 0), t, dist, 5, crash) - h,
-                         waveHeight(p + float2(0, e), t, dist, 5, crash) - h) / e;
-    grad *= strength * 0.8 * saturate(1 - dist / 384);
+constant float CELL = 0.375;  // blocks per water simulation cell; 512 cells
+
+// simulated surface: x height, y how hard waves pile up (foam). rel is horizontal, from the camera.
+static float2 waveAt(texture2d<float, access::sample> field, constant Uniforms& u, float2 rel) {
+    constexpr sampler sm(filter::linear, address::clamp_to_edge);
+    return field.sample(sm, (rel - u.p9.xy) / (512 * CELL)).rg;
+}
+
+static float3 waveNormal(texture2d<float, access::sample> field, constant Uniforms& u, float2 rel, float dist, float strength) {
+    float h = waveAt(field, u, rel).x;
+    float2 grad = float2(waveAt(field, u, rel + float2(CELL, 0)).x - h, waveAt(field, u, rel + float2(0, CELL)).x - h) / CELL;
+    if (dist < 32) {  // wind ripples too fine for the grid
+        float2 w = rel + u.camOff.xz + u.p6.xy;
+        float2 r = float2(vnoise(w, int2(389, 331), float2(u.p6.z * 0.9, u.p6.z * 0.5)),
+                          vnoise(w.yx, int2(331, 389), float2(-u.p6.z * 0.6, u.p6.z))) - 0.5;
+        grad += r * 0.2 * (1 - dist / 32);
+    }
+    grad *= strength * saturate(1 - dist / 96);
     return normalize(float3(-grad.x, 1, -grad.y));
+}
+
+// Wave equation on a grid that follows the camera: waves travel, reflect off shores and are pushed by wind,
+// swimmers and boats. One step per frame.
+kernel void waveKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
+                       const device Quad* quads [[buffer(3)]],
+                       texture2d<float, access::read> prev [[texture(0)]],   // height, velocity, wet, valid
+                       texture2d<float, access::write> next [[texture(1)]],
+                       texture2d<float, access::write> field [[texture(2)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    Scene sc = {accel, quads};
+    int2 p = int2(id) + int2(u.p9.zw);  // the grid moved by whole cells since the last step
+    bool inside = all(p >= 0) && all(p < 512) && u.prevCamOff.w < 0.5;
+    float4 s = inside ? prev.read(uint2(p)) : float4(0);
+    float2 rel = u.p9.xy + (float2(id) + 0.5) * CELL;
+    float2 world = rel + u.camOff.xz + u.p6.xy;
+    float wet = s.z;
+    if (s.w < 0.5 || (id.y + uint(u.camOff.w)) % 32 == 0) {  // is there water at sea level here?
+        Hit h = trace(sc, float3(rel.x + u.camOff.x, u.p10.y, rel.y + u.camOff.z), float3(0, -1, 0), 0.8, false);
+        wet = !h.hit || h.water ? 1 : 0;
+    }
+    float height = 0, vel = 0, dt = u.p10.x;
+    if (wet > 0.5) {
+        height = s.x;
+        float sum = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(p + int2(k < 2 ? k * 2 - 1 : 0, k < 2 ? 0 : k * 2 - 5), 0, 511);
+            float4 n = inside ? prev.read(uint2(q)) : float4(0);
+            sum += n.z > 0.5 ? n.x : height;  // a shore mirrors the wave back
+        }
+        float t = u.p6.z;
+        float wind = vnoise(world, int2(229, 211), float2(t * 1.1, t * 0.4)) - vnoise(world, int2(173, 193), float2(-t * 0.5, -t * 0.9));
+        vel = s.y + (16 * (sum - 4 * height) / (CELL * CELL) + wind * 2.2) * dt;
+        for (int i = 0; i < int(u.p10.z); i++) {
+            float4 m = u.imp[i];
+            vel -= m.z * exp(-length_squared(rel - m.xy) / (m.w * m.w)) * 60 * dt;
+        }
+        vel *= exp(-0.5 * dt);
+        height = mix(height, sum / 4, 0.03) + vel * dt;
+        int edge = min(min(int(id.x), 511 - int(id.x)), min(int(id.y), 511 - int(id.y)));
+        float fade = saturate(edge / 32.0);  // the border soaks waves up instead of mirroring them
+        height = clamp(height * fade * exp(-0.1 * dt), -0.6, 0.6);
+        vel *= fade;
+    }
+    next.write(float4(height, vel, wet, 1), id);
+    float crash = 0;
+    float swell = waveHeight(world, u.p6.z, 0, 2, crash) * 0.5;  // long ocean swell under the simulated waves
+    field.write(float4(swell + height, saturate(crash * 0.5 + max(height - 0.4, 0.0) * 3), 0, 0), id);
 }
 
 // Bright web of focused light on whatever lies under water: the borders between drifting cells, about a block wide.
@@ -258,6 +320,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                         texture2d<float, access::write> outGeom [[texture(4)]],   // normal, distance
                         texture2d<float, access::write> outMat [[texture(5)]],    // albedo, reflectivity
                         texture2d<float, access::read> color [[texture(6)]],
+                        texture2d<float, access::sample> field [[texture(7)]],
                         primitive_acceleration_structure entities [[buffer(4)]],
                         uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
@@ -301,23 +364,19 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     n = length_squared(n) > 1e-20 ? normalize(n) : -v;
     if (dot(n, v) > 0) n = -n;
 
-    // water doesn't write depth, so look for a surface in front of what the depth buffer saw
-    if (u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5) {
-        Hit first = trace(s, u.camOff.xyz, v, dist - 0.05, false);
-        if (first.hit && first.water) {
-            dist = first.t;
-            rel = v * dist;
-            n = dot(first.n, v) > 0 ? -first.n : first.n;
-        }
-    }
-
     float3 p = rel + u.camOff.xyz;
     float eps = 0.01 + dist * 0.0005;
     // Snap to the exact block face with a ray from the eye: normals guessed from depth are wrong on outlines,
     // edges and far blocks, and crawl as you move.
     float slack = 0.01 * dist + 0.08;
-    Hit surf = trace(s, u.camOff.xyz, v, dist + slack, false);
-    if (surf.hit && abs(surf.t - dist) < slack) {
+    // water doesn't write depth, so this ray also finds a surface in front of what the depth buffer saw
+    bool seeWater = u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5;
+    Hit surf = trace(s, u.camOff.xyz, v, dist + slack, !seeWater);
+    if (surf.hit && surf.water && surf.t < dist - 0.05) {
+        dist = surf.t;
+        p = u.camOff.xyz + v * dist;
+        n = dot(surf.n, v) > 0 ? -surf.n : surf.n;
+    } else if (surf.hit && abs(surf.t - dist) < slack) {
         p = u.camOff.xyz + v * surf.t;
         n = dot(surf.n, v) > 0 ? -surf.n : surf.n;
     } else {  // not in the traced scene at that depth (entities, cut-out leaves)
@@ -353,6 +412,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             float3 hp = ro + rd * h.t;
             gi += tp * shade(u, s, hp, h);
             tp *= h.albedo;
+            if (max3(tp.x, tp.y, tp.z) < 0.04) break;  // further bounces would add nothing visible
             ro = hp + h.n * 0.01;
             rd = cosineDir(h.n, seed);
         }
@@ -379,10 +439,14 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 float3 d = normalize(sd + (side * cos(turn) + up * sin(turn)) * radius);
                 Hit block = trace(s, from, d, distant ? 768 : 256, true);
                 // leaves close above only dim foliage: full shadow speckles, none leaves the lower blocks lit
-                float v = !block.hit ? 1 : foliage && block.leaves && block.t < 4 ? 0.4 : 0;
+                float v = !block.hit ? 1 : foliage && block.leaves ? mix(0.35, 0.75, saturate(block.t / 12)) : 0;
                 // from the surface itself, so feet stay attached to their shadow
                 if (v > 0 && hitsEntity(entities, p + n * eps + d * (surf.hit ? 0.0 : 0.15), d)) v = 0;
                 lit += v;
+                if (k == 1 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
+                    count = 2;
+                    break;
+                }
             }
             sun = lit / count;
         }
@@ -401,7 +465,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     bool water = surf.hit && surf.water && u.p5.x > 0.5 && u.p5.w < 0.5;
     float3 wn = n;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
-    if (water && n.y > 0.9) wn = waveNormal(p.xz + u.p6.xy, u.p6.z, dist, u.p7.x * saturate(1 - dist / 80));
+    if (water && n.y > 0.9) wn = waveNormal(field, u, p.xz - u.camOff.xz, dist, u.p7.x * saturate(1 - dist / 80));
     if (u.p2.x > 0.5 && (water || (!surf.water && u.p2.z > 0.5 && rough < 0.6))) {
         float3 rd = reflect(v, wn);
         if (water) rd.y = n.y > 0.9 ? abs(rd.y) : rd.y;
@@ -433,7 +497,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     }
 
     if (surf.hit && surf.leaves && sun > 0 && u.sunColor.w > 0.5)  // sunlight shining through leaves
-        refl += u.sunColor.rgb * albedo * pow(saturate(dot(v, u.sunDir.xyz)), 3.0) * 0.6 * u.p7.w;
+        gi += u.sunColor.rgb * sun * pow(saturate(dot(v, u.sunDir.xyz)), 3.0) * 0.6 * u.p7.w;  // tinted by the leaf texture
 
     outLight.write(float4(finite(gi), ao), id);
     outRefl.write(float4(finite(refl), sun), id);
@@ -452,8 +516,11 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                            texture2d<float, access::read> hGeom [[texture(5)]],
                            texture2d<float, access::write> outLight [[texture(6)]],
                            texture2d<float, access::write> outRefl [[texture(7)]],
+                           texture2d<float, access::read> hCount [[texture(8)]],
+                           texture2d<float, access::write> outCount [[texture(9)]],
                            uint2 id [[thread_position_in_grid]]) {
     float4 l = light.read(id), r = refl.read(id), g = geom.read(id);
+    float count = 0;
     if (g.w >= 0 && u.prevCamOff.w < 0.5) {
         float2 size = float2(light.get_width(), light.get_height());
         float2 ndc = (float2(id) + 0.5) / size * 2 - 1;
@@ -467,9 +534,11 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
             if (all(uv > 0) && all(uv < 1)) {
                 float4 pg = hGeom.read(uint2(uv * size));
                 float expected = length(prel);
-                if (abs(pg.w - expected) < 0.05 * expected + 0.1 && dot(pg.xyz, g.xyz) > 0.8) {
+                if (abs(pg.w - expected) < 0.05 * expected + 0.1 && dot(normalize(pg.xyz), normalize(g.xyz)) > 0.8 &&
+                    abs(length(pg.xyz) - length(g.xyz)) < 0.5) {
                     constexpr sampler sm(filter::linear, address::clamp_to_edge);
-                    l = mix(l, hLight.sample(sm, uv), u.p4.z);
+                    count = min(hCount.read(uint2(uv * size)).r + 1, 64.0);
+                    l = mix(l, hLight.sample(sm, uv), min(u.p4.z, count / (count + 1)));
                     float4 old = hRefl.sample(sm, uv);
                     r.rgb = mix(r.rgb, old.rgb, min(u.p4.z, 0.5));
                     // sunlight that changes sharply is a moving shadow: old frames would average it away
@@ -480,6 +549,7 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
     }
     outLight.write(l, id);
     outRefl.write(r, id);
+    outCount.write(float4(count), id);
 }
 
 // edge-aware a-trous blur, one iteration
@@ -502,8 +572,13 @@ kernel void denoiseKernel(constant int& stride [[buffer(2)]],
                 uint2 q = uint2(clamp(int2(id) + int2(x, y) * stride, int2(0), size - 1));
                 float4 h = geom.read(q);
                 if (h.w < 0) continue;
-                float w = pow(saturate(dot(g.xyz, h.xyz)), 32.0) * exp(-abs(g.w - h.w) / (0.02 * g.w + 0.05));
-                ls += light.read(q) * w;
+                float w = pow(saturate(dot(normalize(g.xyz), normalize(h.xyz))), 32.0) * exp(-abs(g.w - h.w) / (0.02 * g.w + 0.05));
+                if (abs(length(g.xyz) - length(h.xyz)) > 0.5) w = 0;  // different materials never mix
+                float4 lq = light.read(q);
+                // a little luminance edge stop keeps contact shadows and bounce light from melting together
+                w *= exp(-abs(dot(lq.rgb - l.rgb, float3(0.333))) * 1.5 - abs(lq.a - l.a) * 2);
+                w *= (x == 0 || y == 0) ? 1.0 : 0.6;
+                ls += lq * w;
                 rs += refl.read(q) * w;
                 ws += w;
             }
@@ -558,6 +633,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> bloom [[texture(5)]],
                             texture2d<float, access::write> out [[texture(6)]],
                             depth2d<float, access::read> depthTex [[texture(7)]],
+                            texture2d<float, access::sample> field [[texture(8)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -621,6 +697,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
         float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
+        // under water the picture is already fogged: shading past the fog paints black cutouts onto blue
+        if (u.p5.w > 0.5) near *= 1 - smoothstep(8.0, 40.0, dist);
         // the raster image already has vanilla lighting: modulate it instead of relighting
         // Real wave height: march the view ray into the heightfield that sits around the flat water plane
         float height = 0, foam = 0;
@@ -631,12 +709,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         if (waves) {
             float fade = saturate(1 - dist / 160);
             float amp = u.p8.y * saturate(1 - dist / 96), planeY = ray_.y * dist, crash = 0;
-            float t = max((planeY + 1.4 * amp) / ray_.y, 0.0), end = (planeY - 0.65 * amp) / ray_.y;
+            float t = max((planeY + 1.4 * amp) / ray_.y, 0.0), end = (planeY - 0.8 * amp) / ray_.y;
             float2 origin = u.camOff.xz + u.p6.xy;
-            float stepT = (end - t) / 14, above = 1.4 * amp;
-            for (int i = 0; amp > 0 && i < 14; i++) {
+            float stepT = (end - t) / 12, above = 1.4 * amp;
+            for (int i = 0; amp > 0 && i < 12; i++) {
                 float3 q = ray_ * (t + stepT);
-                float d1 = q.y - planeY - waveHeight(q.xz + origin, u.p6.z, dist, 2, crash) * amp;
+                float d1 = q.y - planeY - waveAt(field, u, q.xz).x * amp;
                 if (d1 < 0) {
                     t += stepT * above / max(above - d1, 1e-4);
                     break;
@@ -646,8 +724,10 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             }
             float2 at_ = (ray_ * t).xz + origin;
             spotAt = at_;
-            height = waveHeight(at_, u.p6.z, dist, 3, crash) * fade;
-            wn = waveNormal(at_, u.p6.z, dist, max(u.p7.x, 0.4) * u.p8.y);
+            float2 wave = waveAt(field, u, (ray_ * t).xz);
+            height = wave.x * fade;
+            crash = wave.y;
+            wn = waveNormal(field, u, (ray_ * t).xz, dist, max(u.p7.x, 0.4) * u.p8.y);
             // broken white water where swells collide, and flecks on tall crests
             float lace = vnoise(at_, int2(787, 733), float2(u.p6.z * 0.7, -u.p6.z * 0.5)) * 0.6
                        + vnoise(at_.yx, int2(1801, 1693), float2(-u.p6.z, u.p6.z * 0.8)) * 0.4;

@@ -1,5 +1,8 @@
 package dev.metalrt;
 
+import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
+import net.fabricmc.fabric.api.resource.v1.pack.PackActivationType;
+import net.fabricmc.loader.api.FabricLoader;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.pebbles_boon.metalrender.api.FrameContext;
@@ -29,18 +32,22 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private final SceneMesher mesher = new SceneMesher();
     private final EntityShadows entities = new EntityShadows();
     private static MetalRT instance;
-    private final ByteBuffer uniforms = ByteBuffer.allocateDirect(512).order(ByteOrder.nativeOrder());
+    private final ByteBuffer uniforms = ByteBuffer.allocateDirect(1024).order(ByteOrder.nativeOrder());
     private final Matrix4f viewProj = new Matrix4f(), prevViewProj = new Matrix4f();
     private final double[] prevCamera = new double[3];
     private FrameContext frame;
     private String shader;
     private boolean failed, historyValid;
     private int frameIndex;
+    private long waveX, waveZ, waveTime;
 
     @Override
     public void onInitializeClient() {
         instance = this;
         Config.load();
+        ResourceLoader.registerBuiltinPack(Identifier.fromNamespaceAndPath("metalrt", "pbr"),
+                FabricLoader.getInstance().getModContainer("metalrt").orElseThrow(), Component.literal("MetalRT PBR blocks"),
+                PackActivationType.NORMAL);
         try {
             Native.load();
             shader = Native.shaderSource();
@@ -65,6 +72,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             if (mc.debugEntries.getStatus(f3) == DebugScreenEntryStatus.NEVER && Config.on("f3")) {
                 mc.debugEntries.setStatus(f3, DebugScreenEntryStatus.IN_OVERLAY);
             }
+            if (mc.gui.screen() == null) applyPack(mc);
             if (!isActive()) {
                 mesher.tick(null, null);
                 historyValid = false;
@@ -73,6 +81,16 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 if (Config.get("farRt") == 0 && mc.gui.screen() == null && FarScene.available()) askFarTerrain(mc);
             }
         });
+    }
+
+    /** The settings switch adds or removes the built-in pack; Minecraft reloads textures only when it changed. */
+    private static void applyPack(Minecraft mc) {
+        var packs = mc.getResourcePackRepository();
+        boolean want = Config.on("pbrPack"), have = packs.getSelectedIds().contains("metalrt:pbr");
+        if (want == have || packs.getPack("metalrt:pbr") == null) return;
+        if (want) packs.addPack("metalrt:pbr");
+        else packs.removePack("metalrt:pbr");
+        mc.options.updateResourcePacks(packs);
     }
 
     /** Asked once, the first time MetalRender's far terrain is running; the answer stays in the settings. */
@@ -204,12 +222,38 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 (System.currentTimeMillis() % 3_600_000) / 1000f, Math.min(mesher.reach, 128));
         put(Config.pct("waves"), Config.pct("caustics"), Config.pct("godrays"), Config.pct("sss"));
         put(Config.pct("emissiveBloom"), Config.pct("waveHeight"), 0, 0);
+        putWater(level, eyeX, eyeZ);
 
         prevViewProj.set(viewProj);
         prevCamera[0] = eyeX;
         prevCamera[1] = eyeY;
         prevCamera[2] = eyeZ;
         historyValid = true;
+    }
+
+    /** The water simulation grid follows the camera in whole cells; swimmers and boats push on it. */
+    private void putWater(ClientLevel level, double eyeX, double eyeZ) {
+        double cell = 0.375;
+        long x = (long) Math.floor(eyeX / cell) - 256, z = (long) Math.floor(eyeZ / cell) - 256, now = System.nanoTime();
+        put((float) (x * cell - eyeX), (float) (z * cell - eyeZ), Math.clamp(x - waveX, -512, 512), Math.clamp(z - waveZ, -512, 512));
+        float dt = Math.min((now - waveTime) / 1e9f, 1 / 30f);
+        waveX = x;
+        waveZ = z;
+        waveTime = now;
+        float[] pushes = new float[48];
+        int count = 0;
+        for (var e : level.entitiesForRendering()) {
+            float speed = (float) Math.hypot(e.getX() - e.xOld, e.getZ() - e.zOld) + (float) Math.abs(e.getY() - e.yOld);
+            if (count == 12 || !e.isInWater() || speed < 0.02f || Math.abs(e.getY() - 62.5) > 2
+                    || Math.abs(e.getX() - eyeX) > 90 || Math.abs(e.getZ() - eyeZ) > 90) continue;
+            pushes[count * 4] = (float) (e.getX() - eyeX);
+            pushes[count * 4 + 1] = (float) (e.getZ() - eyeZ);
+            pushes[count * 4 + 2] = Math.min(speed * 2, 0.5f);
+            pushes[count * 4 + 3] = Math.max(e.getBbWidth(), 0.6f);
+            count++;
+        }
+        put(dt, 63.5f - mesher.originY, count, 0);
+        for (float f : pushes) uniforms.putFloat(f);
     }
 
     private void put(float a, float b, float c, float d) {

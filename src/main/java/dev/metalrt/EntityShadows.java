@@ -20,12 +20,24 @@ final class EntityShadows {
     private static final int MAX_QUADS = 40_000;
 
     private final ByteBuffer vertices = ByteBuffer.allocateDirect(MAX_QUADS * 48).order(ByteOrder.nativeOrder());
-    private final VertexConsumer sink = proxy(VertexConsumer.class, (self, method, args) -> {
-        if (method.getName().equals("addVertex") && args.length == 11 && vertices.remaining() >= 12) {
-            vertices.putFloat((float) args[0]).putFloat((float) args[1]).putFloat((float) args[2]);
+    // a real class: a reflective proxy boxed eleven arguments for every vertex of every entity, every frame
+    private final VertexConsumer sink = new VertexConsumer() {
+        @Override
+        public void addVertex(float x, float y, float z, int color, float u, float v, int overlay, int light, float nx,
+                float ny, float nz) {
+            if (vertices.remaining() >= 12) vertices.putFloat(x).putFloat(y).putFloat(z);
         }
-        return method.getReturnType() == VertexConsumer.class ? self : null;
-    });
+
+        @Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+        @Override public VertexConsumer setColor(int color) { return this; }
+        @Override public VertexConsumer setUv(float u, float v) { return this; }
+        @Override public VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public VertexConsumer setUv3(float u, float v) { return this; }
+        @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
+        @Override public VertexConsumer setLineWidth(float width) { return this; }
+    };
     private final SubmitNodeCollector collector = proxy(SubmitNodeCollector.class, (self, method, args) -> {
         if (method.isDefault()) return InvocationHandler.invokeDefault(self, method, args);
         if (method.getName().equals("order")) return self;

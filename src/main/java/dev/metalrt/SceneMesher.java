@@ -54,7 +54,7 @@ final class SceneMesher {
     private final ArrayDeque<int[]> queue = new ArrayDeque<>();
     private ClientLevel level;
     private int radius, ticks;
-    private boolean dirty, farDirty;
+    private boolean dirty, farDirty, pack;
     private final int[] versions = new int[1];
     private final FarScene far = new FarScene();
     private int unseen; // sections at the head of the queue that were never meshed
@@ -73,7 +73,8 @@ final class SceneMesher {
     }
 
     void tick(ClientLevel world, BlockPos player) {
-        if (world != level || radius != wantedRadius()) {
+        if (world != level || radius != wantedRadius() || pack != Config.on("pbrPack")) {
+            pack = Config.on("pbrPack");  // materials are baked into the meshes
             level = world;
             radius = wantedRadius();
             offsets = offsets(radius);
