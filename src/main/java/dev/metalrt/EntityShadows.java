@@ -13,6 +13,8 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.HashMap;
+import java.util.Map;
 
 /** Records the posed model triangles of nearby entities by running their renderers into a fake collector. */
 final class EntityShadows {
@@ -45,6 +47,8 @@ final class EntityShadows {
         return null;
     });
     private boolean warned;
+    private final ByteBuffer before = ByteBuffer.allocateDirect(MAX_QUADS * 48).order(ByteOrder.nativeOrder());
+    private Map<Integer, float[]> last = new HashMap<>();  // entity id to its vertices in world space
 
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, handler));
@@ -57,15 +61,31 @@ final class EntityShadows {
         m.renderToBuffer(pose, sink, 0, 0, -1);
     }
 
+    /** Writes where this entity's vertices were last frame (NaN if unknown) and keeps this frame's for the next. */
+    private void remember(int id, int start, int originX, int originY, int originZ, Map<Integer, float[]> next) {
+        int n = (vertices.position() - start) / 4;
+        float[] now = new float[n], old = last.get(id);
+        boolean known = old != null && old.length == n;
+        for (int i = 0; i < n; i++) {
+            int origin = i % 3 == 0 ? originX : i % 3 == 1 ? originY : originZ;
+            now[i] = vertices.getFloat(start + i * 4) + origin;
+            before.putFloat(start + i * 4, known ? old[i] - origin : Float.NaN);
+        }
+        next.put(id, now);
+    }
+
     /** Positions are relative to the scene origin, like the terrain. */
     void collect(float partialTick, int originX, int originY, int originZ) {
         vertices.clear();
+        before.clear();
+        Map<Integer, float[]> next = new HashMap<>();
         Minecraft mc = Minecraft.getInstance();
         Entity viewer = mc.getCameraEntity();
         var dispatcher = mc.getEntityRenderDispatcher();
         CameraRenderState camera = new CameraRenderState();
         for (Entity e : mc.level.entitiesForRendering()) {
             if (viewer == null || e.isInvisible() || e.isSpectator() || e.distanceToSqr(viewer) > RANGE * RANGE) continue;
+            int start = vertices.position();
             try {
                 EntityRenderState state = dispatcher.extractEntity(e, partialTick);
                 dispatcher.submit(state, camera, state.x - originX, state.y - originY, state.z - originZ, new PoseStack(),
@@ -74,7 +94,9 @@ final class EntityShadows {
                 if (!warned) MetalRT.LOG.warn("No traced shadow for {}", e.getType(), ex);
                 warned = true;
             }
+            remember(e.getId(), start, originX, originY, originZ, next);
         }
-        Native.setEntities(vertices, vertices.position() / 48);
+        last = next;
+        Native.setEntities(vertices, before, vertices.position() / 48);
     }
 }
