@@ -11,13 +11,19 @@ import java.nio.file.StandardCopyOption;
 final class Native {
     static native void setScene(ByteBuffer vertices, ByteBuffer quads, int quadCount, ByteBuffer sections, int sectionCount);
 
-    static native void setEntities(ByteBuffer vertices, int quadCount);
+    static native void setEntities(ByteBuffer vertices, ByteBuffer before, int quadCount);
+
+    static native boolean interpolate(long mrContext, long colorTexture);
+
+    static native void restore(long mrContext, long colorTexture);
 
     static native float gpuMillis();
 
+    static native float interpMillis();
+
     static native String render(long mrContext, long colorTexture, long depthTexture, ByteBuffer uniforms, int uniformBytes,
             int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean bloom,
-            boolean antiAlias, String shaderSource);
+            int antiAlias, boolean motion, String shaderSource);
 
     static void load() throws IOException {
         Path lib = Files.createTempFile("libmetalrt", ".dylib");

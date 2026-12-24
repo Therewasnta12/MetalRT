@@ -25,6 +25,9 @@ struct Uniforms {
     float4 p9;          // water grid: offset from camera, cells moved
     float4 p10;         // water step seconds, sea level ray height, impulse count
     float4 imp[12];     // swimmers: offset from camera, strength, radius
+    float4x4 cleanViewProj;      // this frame without the anti-aliasing jitter
+    float4x4 prevCleanViewProj;
+    float4 info;                 // x 1 = drop anti-aliasing history
 };
 
 struct Quad {
@@ -87,8 +90,14 @@ static uint pcg(thread uint& s) {
 }
 static float rnd(thread uint& s) { return float(pcg(s)) / 4294967296.0; }
 
-static float3 cosineDir(float3 n, thread uint& s) {
-    float z = rnd(s) * 2 - 1, a = rnd(s) * 2 * M_PI_F, r = sqrt(max(0.0, 1 - z * z));
+static uint hash(uint x) {
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+static float3 cosineDir(float3 n, float2 xi) {  // cosine-weighted: a uniform sphere point pushed along the normal
+    float z = xi.x * 2 - 1, a = xi.y * 2 * M_PI_F, r = sqrt(max(0.0, 1 - z * z));
     return normalize(n + 0.999 * float3(r * cos(a), r * sin(a), z));
 }
 
@@ -395,12 +404,17 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     bool distant = dist > 256;  // far terrain: sun shadows only, bounce rays would not be seen
     float3 o = p + n * eps;
 
-    uint seed = (id.x * 1973u + id.y * 9277u + uint(u.camOff.w) * 26699u) | 1u;
+    // pixel and frame are hashed, so neighbours and successive frames draw unrelated numbers
+    uint seed = hash(id.x + hash(id.y + hash(uint(u.camOff.w))));
+    // R2 low-discrepancy sequence, shifted per pixel: samples of this and later frames fill the hemisphere evenly
+    uint pixel = hash(id.x + hash(id.y));
+    float2 shift = float2(pixel & 0xffff, pixel >> 16) / 65536.0;
     int samples = int(u.p0.y), bounces = int(u.p0.x);
     float3 gi = 0;
     float ao = 0;
     for (int i = 0; i < (foliage || distant ? 0 : samples); i++) {
-        float3 ro = o, rd = cosineDir(n, seed), tp = 1;
+        float index = float(uint(u.camOff.w) % 4096 * uint(samples) + uint(i));
+        float3 ro = o, rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909))), tp = 1;
         for (int k = 0; k < max(bounces, 1); k++) {
             Hit h = trace(s, ro, rd, 32, true);
             if (k == 0) ao += h.hit ? saturate(1 - h.t / u.p0.z) : 0;
@@ -410,11 +424,11 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 break;
             }
             float3 hp = ro + rd * h.t;
-            gi += tp * shade(u, s, hp, h);
+            gi += min(tp * shade(u, s, hp, h), float3(3));  // a tiny bright source must not leave fireflies
             tp *= h.albedo;
             if (max3(tp.x, tp.y, tp.z) < 0.04) break;  // further bounces would add nothing visible
             ro = hp + h.n * 0.01;
-            rd = cosineDir(h.n, seed);
+            rd = cosineDir(h.n, float2(rnd(seed), rnd(seed)));
         }
     }
     gi /= samples;
@@ -434,7 +448,9 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             float spread = foliage ? 0 : u.p1.z * 0.1, spin = rnd(seed) * 6.2831853;
             int count = distant || spread == 0 ? 1 : 4;
             float lit = 0;
-            for (int k = 0; k < count; k++) {
+            constexpr int order[4] = {0, 3, 1, 2};
+            for (int i = 0; i < count; i++) {
+                int k = count == 1 ? 0 : order[i];
                 float radius = spread * sqrt((k + rnd(seed)) / count), turn = spin + k * 2.399963;
                 float3 d = normalize(sd + (side * cos(turn) + up * sin(turn)) * radius);
                 Hit block = trace(s, from, d, distant ? 768 : 256, true);
@@ -443,7 +459,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 // from the surface itself, so feet stay attached to their shadow
                 if (v > 0 && hitsEntity(entities, p + n * eps + d * (surf.hit ? 0.0 : 0.15), d)) v = 0;
                 lit += v;
-                if (k == 1 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
+                if (i == 1 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
                     count = 2;
                     break;
                 }
@@ -507,84 +523,120 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     outMat.write(float4(albedo, mirror), id);
 }
 
+static float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+static float3 viewDir(constant Uniforms& u, float2 uv) { return normalize(unproject(u, uv, 0.5)); }
+
 kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                            texture2d<float, access::read> light [[texture(0)]],
                            texture2d<float, access::read> refl [[texture(1)]],
                            texture2d<float, access::read> geom [[texture(2)]],
-                           texture2d<float, access::sample> hLight [[texture(3)]],
-                           texture2d<float, access::sample> hRefl [[texture(4)]],
+                           texture2d<float, access::read> hLight [[texture(3)]],
+                           texture2d<float, access::read> hRefl [[texture(4)]],
                            texture2d<float, access::read> hGeom [[texture(5)]],
                            texture2d<float, access::write> outLight [[texture(6)]],
                            texture2d<float, access::write> outRefl [[texture(7)]],
-                           texture2d<float, access::read> hCount [[texture(8)]],
-                           texture2d<float, access::write> outCount [[texture(9)]],
+                           texture2d<float, access::read> hMoments [[texture(8)]],  // frames, mean, mean square
+                           texture2d<float, access::write> outMoments [[texture(9)]],
                            uint2 id [[thread_position_in_grid]]) {
     float4 l = light.read(id), r = refl.read(id), g = geom.read(id);
+    float lum = luma(l.rgb) + l.a;
     float count = 0;
-    if (g.w >= 0 && u.prevCamOff.w < 0.5) {
+    float2 moments = float2(lum, lum * lum);
+    if (g.w >= 0 && u.prevCamOff.w < 0.5 && u.p4.z > 0) {
         float2 size = float2(light.get_width(), light.get_height());
-        float2 ndc = (float2(id) + 0.5) / size * 2 - 1;
-        float4 mid = u.invViewProj * float4(ndc, 0.5, 1);
-        float3 p = normalize(mid.xyz / mid.w) * g.w + u.camOff.xyz;
+        float3 p = viewDir(u, (float2(id) + 0.5) / size) * g.w + u.camOff.xyz;
         float3 prel = p - u.prevCamOff.xyz;
         float4 clip = u.prevViewProj * float4(prel, 1);
-        if (clip.w > 0) {
-            float2 q = clip.xy / clip.w;
-            float2 uv = q * 0.5 + 0.5;
-            if (all(uv > 0) && all(uv < 1)) {
-                float4 pg = hGeom.read(uint2(uv * size));
-                float expected = length(prel);
-                if (abs(pg.w - expected) < 0.05 * expected + 0.1 && dot(normalize(pg.xyz), normalize(g.xyz)) > 0.8 &&
-                    abs(length(pg.xyz) - length(g.xyz)) < 0.5) {
-                    constexpr sampler sm(filter::linear, address::clamp_to_edge);
-                    count = min(hCount.read(uint2(uv * size)).r + 1, 64.0);
-                    l = mix(l, hLight.sample(sm, uv), min(u.p4.z, count / (count + 1)));
-                    float4 old = hRefl.sample(sm, uv);
-                    r.rgb = mix(r.rgb, old.rgb, min(u.p4.z, 0.5));
-                    // sunlight that changes sharply is a moving shadow: old frames would average it away
-                    r.a = mix(r.a, old.a, min(u.p4.z, 0.6) * (1 - 0.85 * abs(r.a - old.a)));
-                }
+        float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+        if (clip.w > 0 && all(uv > 0) && all(uv < 1)) {
+            // the four history texels around the old position, each checked on its own so surfaces never mix
+            float2 at = uv * size - 0.5, f = fract(at);
+            float3 n = normalize(g.xyz);
+            float expected = length(prel), ws = 0, wsun = 0;
+            float4 ol = 0, orf = 0;
+            float3 om = 0;
+            for (int i = 0; i < 4; i++) {
+                int2 c = int2(i & 1, i >> 1);
+                uint2 q = uint2(clamp(int2(floor(at)) + c, int2(0), int2(size) - 1));
+                float4 pg = hGeom.read(q);
+                if (pg.w < 0 || abs(length(pg.xyz) - length(g.xyz)) > 0.5 || dot(normalize(pg.xyz), n) < 0.85 ||
+                    abs(pg.w - expected) > 0.03 * expected + 0.1) continue;
+                float w = (c.x ? f.x : 1 - f.x) * (c.y ? f.y : 1 - f.y) + 1e-4;
+                ol += hLight.read(q) * w;
+                orf += hRefl.read(q) * w;
+                om += hMoments.read(q).rgb * w;
+                ws += w;
+            }
+            if (ws > 0.01) {
+                ol /= ws;
+                orf /= ws;
+                om /= ws;
+                count = min(om.x + 1, 64.0);
+                float keep = min(u.p4.z, count / (count + 1));
+                l = mix(l, ol, keep);
+                moments = mix(moments, om.yz, keep);
+                r.rgb = mix(r.rgb, orf.rgb, min(keep, 0.5));
+                // sunlight: old values may only lie within what rays nearby see now, so a moving shadow
+                // updates at once while a noisy penumbra still averages out
+                float lo = r.a, hi = r.a;
+                for (int y = -1; y <= 1; y++)
+                    for (int x = -1; x <= 1; x++) {
+                        float a = refl.read(uint2(clamp(int2(id) + int2(x, y) * 2, int2(0), int2(size) - 1))).a;
+                        lo = min(lo, a);
+                        hi = max(hi, a);
+                    }
+                wsun = min(keep, 0.85);
+                r.a = mix(r.a, clamp(orf.a, lo, hi), wsun);
             }
         }
     }
     outLight.write(l, id);
     outRefl.write(r, id);
-    outCount.write(float4(count), id);
+    outMoments.write(float4(count, moments, 0), id);
 }
 
-// edge-aware a-trous blur, one iteration
-kernel void denoiseKernel(constant int& stride [[buffer(2)]],
+// edge-aware a-trous blur, one iteration; blurs hard where the history says the pixel is still noisy
+kernel void denoiseKernel(constant Uniforms& u [[buffer(0)]], constant int& stride [[buffer(2)]],
                           texture2d<float, access::read> light [[texture(0)]],
                           texture2d<float, access::read> refl [[texture(1)]],
                           texture2d<float, access::read> geom [[texture(2)]],
                           texture2d<float, access::write> outLight [[texture(3)]],
                           texture2d<float, access::write> outRefl [[texture(4)]],
+                          texture2d<float, access::read> moments [[texture(5)]],
                           uint2 id [[thread_position_in_grid]]) {
     float4 g = geom.read(id);
     float4 l = light.read(id), r = refl.read(id);
     if (g.w >= 0) {
-        float4 ls = l, rs = r;
-        float ws = 1;
         int2 size = int2(light.get_width(), light.get_height());
+        float3 m = moments.read(id).rgb, n = normalize(g.xyz);
+        float3 p = viewDir(u, (float2(id) + 0.5) / float2(size)) * g.w;
+        // too few frames to know the variance yet: assume noisy
+        float variance = m.x < 4 ? 0.25 : max(m.z - m.y * m.y, 0.0);
+        float sigma = 2.5 * sqrt(variance) + 0.02, here = luma(l.rgb) + l.a;
+        float4 ls = l;
+        float ws = 1, sun = r.a, sunW = 1;
         for (int y = -1; y <= 1; y++)
             for (int x = -1; x <= 1; x++) {
                 if (x == 0 && y == 0) continue;
                 uint2 q = uint2(clamp(int2(id) + int2(x, y) * stride, int2(0), size - 1));
                 float4 h = geom.read(q);
-                if (h.w < 0) continue;
-                float w = pow(saturate(dot(normalize(g.xyz), normalize(h.xyz))), 32.0) * exp(-abs(g.w - h.w) / (0.02 * g.w + 0.05));
-                if (abs(length(g.xyz) - length(h.xyz)) > 0.5) w = 0;  // different materials never mix
-                float4 lq = light.read(q);
-                // a little luminance edge stop keeps contact shadows and bounce light from melting together
-                w *= exp(-abs(dot(lq.rgb - l.rgb, float3(0.333))) * 1.5 - abs(lq.a - l.a) * 2);
+                if (h.w < 0 || abs(length(g.xyz) - length(h.xyz)) > 0.5) continue;  // materials never mix
+                // distance from this pixel's plane, so floors seen edge-on are still filtered
+                float off = abs(dot(n, viewDir(u, (float2(q) + 0.5) / float2(size)) * h.w - p));
+                float w = pow(saturate(dot(n, normalize(h.xyz))), 32.0) * exp(-off / (0.004 * g.w + 0.03));
                 w *= (x == 0 || y == 0) ? 1.0 : 0.6;
-                ls += lq * w;
-                rs += refl.read(q) * w;
-                ws += w;
+                float4 lq = light.read(q);
+                float wl = w * exp(-abs(luma(lq.rgb) + lq.a - here) / sigma);
+                ls += lq * wl;
+                ws += wl;
+                if (stride == 1) {  // sunlight gets one tight pass only, so shadow edges stay
+                    sun += refl.read(q).a * w;
+                    sunW += w;
+                }
             }
         l = ls / ws;
-        float sun = stride > 1 ? r.a : rs.a / ws;  // wider passes would smear shadow edges
-        r.a = sun;  // blurring rgb turns mirrors into mush
+        r.a = sun / sunW;  // reflections are single mirror rays: nothing to denoise in their colour
     }
     outLight.write(l, id);
     outRefl.write(r, id);
@@ -733,7 +785,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                        + vnoise(at_.yx, int2(1801, 1693), float2(-u.p6.z, u.p6.z * 0.8)) * 0.4;
             float ragged = smoothstep(0.45, 0.8, lace);
             // only close by: froth finer than a pixel is just static
-            foam = saturate(crash * ragged + saturate((height - 0.45) * 2) * ragged) * 0.5 * saturate(1 - dist / 64);
+            foam = saturate(crash * ragged) * 0.4 * saturate(1 - dist / 64);
             float2 size = float2(out.get_width(), out.get_height());
             // bend what is seen below and above the surface by its slope
             // close water only: further out it smears hairline seams and shore edges into dotted chains
@@ -849,4 +901,174 @@ kernel void fxaaKernel(texture2d<float, access::sample> src [[texture(0)]],
     float3 b = 0.5 * a + 0.25 * (src.sample(sm, uv - dir * 0.5).rgb + src.sample(sm, uv + dir * 0.5).rgb);
     float lb = dot(b, luma);
     out.write(float4(lb < lo || lb > hi ? a : b, mid.a), id);
+}
+
+// Where each pixel was last frame. x,y: movement in uv. z: distance it should have had from the previous camera
+// (-1 unknown). w: distance now. Entities use last frame's posed vertices, so limbs move correctly too.
+kernel void motionKernel(constant Uniforms& u [[buffer(0)]],
+                         primitive_acceleration_structure entities [[buffer(4)]],
+                         const device packed_float3* before [[buffer(5)]],
+                         depth2d<float, access::read> depthTex [[texture(0)]],
+                         texture2d<float, access::read> geom [[texture(1)]],
+                         texture2d<float, access::write> out [[texture(2)]],
+                         uint2 id [[thread_position_in_grid]]) {
+    float2 size = float2(out.get_width(), out.get_height()), uv = (float2(id) + 0.5) / size;
+    float d = depthTex.read(id);
+    float3 ray_ = viewDir(u, uv);
+    float dist = isSky(d) ? 1e5 : length(unproject(u, uv, d));
+    // water writes no depth: its motion is that of the surface, not of the floor behind it
+    uint2 gq = uint2(uv * float2(geom.get_width(), geom.get_height()));
+    float4 g = geom.read(gq);
+    if (g.w >= 0 && abs(length(g.xyz) - 2) < 0.3) {
+        float t = viewDir(u, (float2(gq) + 0.5) / float2(geom.get_width(), geom.get_height())).y * g.w / ray_.y;
+        if (t > 0 && t < dist - 0.05) dist = t;
+    }
+    bool sky_ = dist >= 1e5;
+    float3 rel = ray_ * (sky_ ? 1.0 : dist);
+    float3 was = sky_ ? rel : rel + u.camOff.xyz - u.prevCamOff.xyz;
+    bool known = true;
+    if (!sky_) {
+        intersector<triangle_data> it;
+        it.assume_geometry_type(geometry_type::triangle);
+        it.force_opacity(forced_opacity::opaque);
+        auto h = it.intersect(ray(u.camOff.xyz, ray_, 0.05, dist + 0.1), entities);
+        if (h.type != intersection_type::none && abs(h.distance - dist) < 0.02 * dist + 0.05) {
+            uint first = h.primitive_id / 2 * 4, second = (h.primitive_id & 1) ? 2 : 1;
+            float2 b = h.triangle_barycentric_coord;
+            float3 p = float3(before[first]) * (1 - b.x - b.y) + float3(before[first + second]) * b.x
+                     + float3(before[first + second + 1]) * b.y;
+            if (all(isfinite(p))) was = p - u.prevCamOff.xyz;
+            else known = false;  // just appeared
+        }
+    }
+    float w = sky_ ? 0 : 1;
+    float4 now = u.cleanViewProj * float4(rel, w), then = u.prevCleanViewProj * float4(was, w);
+    float2 motion = 0;
+    if (now.w > 0 && then.w > 0) motion = (now.xy / now.w - then.xy / then.w) * 0.5;
+    else known = false;
+    out.write(float4(motion, !known ? -1 : sky_ ? 1e5 : length(was), dist), id);
+}
+
+static bool sameDepth(float a, float b) { return abs(a - b) < 0.05 * b + 0.2; }
+
+static float3 toYCoCg(float3 c) {
+    return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25)));
+}
+static float3 fromYCoCg(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+// Catmull-Rom from five bilinear taps: resampled history stays sharp instead of blurring a little every frame
+static float3 sharpSample(texture2d<float, access::sample> t, float2 uv) {
+    constexpr sampler sm(filter::linear, address::clamp_to_edge);
+    float2 size = float2(t.get_width(), t.get_height()), at = uv * size, c = floor(at - 0.5) + 0.5, f = at - c;
+    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    float2 p0 = (c - 1) / size, p3 = (c + 2) / size, p12 = (c + w2 / w12) / size;
+    float4 sum = float4(t.sample(sm, float2(p12.x, p0.y)).rgb, 1) * w12.x * w0.y
+               + float4(t.sample(sm, float2(p0.x, p12.y)).rgb, 1) * w0.x * w12.y
+               + float4(t.sample(sm, p12).rgb, 1) * w12.x * w12.y
+               + float4(t.sample(sm, float2(p3.x, p12.y)).rgb, 1) * w3.x * w12.y
+               + float4(t.sample(sm, float2(p12.x, p3.y)).rgb, 1) * w12.x * w3.y;
+    return max(sum.rgb / sum.a, 0.0);
+}
+
+kernel void taaKernel(constant Uniforms& u [[buffer(0)]],
+                      texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::sample> history [[texture(1)]],
+                      texture2d<float, access::read> motion [[texture(2)]],
+                      texture2d<float, access::read> before [[texture(3)]],
+                      texture2d<float, access::write> keep [[texture(4)]],
+                      texture2d<float, access::write> out [[texture(5)]],
+                      uint2 id [[thread_position_in_grid]]) {
+    int2 size = int2(src.get_width(), src.get_height());
+    float4 here = src.read(id), m = motion.read(id), closest = m;
+    float3 mean = 0, square = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            uint2 q = uint2(clamp(int2(id) + int2(x, y), int2(0), size - 1));
+            float3 c = toYCoCg(src.read(q).rgb);
+            mean += c;
+            square += c * c;
+            float4 mq = motion.read(q);
+            if (mq.w < closest.w) closest = mq;  // edges follow the object in front
+        }
+    mean /= 9;
+    float3 sigma = sqrt(max(square / 9 - mean * mean, 0.0));
+    float2 uv = (float2(id) + 0.5) / float2(size), was = uv - closest.xy;
+    float3 result = here.rgb;
+    if (u.info.x < 0.5 && closest.z > 0 && all(was > 0) && all(was < 1)) {
+        // was the same surface there last frame? if not, it has just been uncovered
+        bool seen = false;
+        for (int k = 0; k < 5 && !seen; k++) {
+            int2 o = int2(k == 1 ? 2 : k == 2 ? -2 : 0, k == 3 ? 2 : k == 4 ? -2 : 0);
+            seen = sameDepth(before.read(uint2(clamp(int2(was * float2(size)) + o, int2(0), size - 1))).w, closest.z);
+        }
+        if (seen) {
+            float3 old = toYCoCg(sharpSample(history, was));
+            float3 extent = 1.25 * sigma + 0.004, off = old - mean;
+            float3 over = abs(off) / extent;
+            old = mean + off / max(1.0, max3(over.x, over.y, over.z));  // clip towards what is there now
+            float speed = length(closest.xy * float2(size));
+            result = mix(fromYCoCg(old), here.rgb, mix(0.1, 0.25, saturate(speed / 16)));
+        }
+    }
+    keep.write(float4(result, here.a), id);
+    out.write(float4(saturate(result), here.a), id);
+}
+
+// The frame half way between the previous and the current one: each pixel follows the motion both ways.
+kernel void interpKernel(texture2d<float, access::read> final_ [[texture(0)]],   // what was about to be shown
+                         texture2d<float, access::read> world [[texture(1)]],    // current, before hand and GUI
+                         texture2d<float, access::sample> previous [[texture(2)]],
+                         texture2d<float, access::read> motion [[texture(3)]],
+                         texture2d<float, access::read> before [[texture(4)]],
+                         texture2d<float, access::write> out [[texture(5)]],
+                         uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler sm(filter::linear, address::clamp_to_edge);
+    float4 shown = final_.read(id);
+    // hand, crosshair and HUD differ from the world image: show those as they are, never moved
+    if (any(abs(shown.rgb - world.read(id).rgb) > 1.5 / 255)) {
+        out.write(shown, id);
+        return;
+    }
+    int2 size = int2(world.get_width(), world.get_height());
+    float2 p = float2(id) + 0.5, fsize = float2(size);
+    auto at = [&](float2 q) { return motion.read(uint2(clamp(int2(q), int2(0), size - 1))); };
+    constexpr float2 seeds[5] = {float2(0, 0), float2(24, 0), float2(-24, 0), float2(0, 24), float2(0, -24)};
+    float2 best = p, bestMotion = 0, far = p;
+    float nearest = 1e9, farthest = -1, expected = -1;
+    for (int k = 0; k < 5; k++) {
+        float4 m = at(p + seeds[k]);
+        float2 q = p;
+        for (int i = 0; i < 3; i++) {
+            q = p + m.xy * fsize * 0.5;
+            m = at(q);
+        }
+        if (length(p + m.xy * fsize * 0.5 - q) < 1.5 && m.w < nearest) {  // lands here, and is in front
+            nearest = m.w;
+            best = q;
+            bestMotion = m.xy;
+            expected = m.z;
+        }
+        float4 s = at(p + seeds[k]);
+        if (s.w > farthest) {
+            farthest = s.w;
+            far = s.xy;
+        }
+    }
+    if (nearest > 1e8) {  // a hole: take the background's movement
+        bestMotion = far;
+        best = p + far * fsize * 0.5;
+        expected = at(best).z;
+    }
+    float2 cur = best / fsize, old = cur - bestMotion;
+    bool curOk = all(cur > 0) && all(cur < 1);
+    bool oldOk = all(old > 0) && all(old < 1) && expected > 0 && sameDepth(before.read(uint2(clamp(int2(old * fsize), int2(0), size - 1))).w, expected);
+    float3 b = previous.sample(sm, old).rgb;
+    // the current image is sampled bilinearly by hand, matching the previous one
+    float2 c = best - 0.5, f = fract(c);
+    int2 i = int2(floor(c));
+    auto px = [&](int2 o) { return world.read(uint2(clamp(i + o, int2(0), size - 1))).rgb; };
+    float3 a = mix(mix(px(int2(0, 0)), px(int2(1, 0)), f.x), mix(px(int2(0, 1)), px(int2(1, 1)), f.x), f.y);
+    float3 result = curOk && oldOk ? (a + b) * 0.5 : curOk ? a : oldOk ? b : shown.rgb;
+    out.write(float4(result, shown.a), id);
 }
