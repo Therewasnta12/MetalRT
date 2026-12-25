@@ -16,5 +16,16 @@
     "fabric-api": "*",
     "metalrender": ">=2.1.1"
   },
+  "breaks": {
+    "sodium": "*",
+    "iris": "*",
+    "vulkanmod": "*",
+    "metallum": "*",
+    "mcopt": "*",
+    "metalfx": "*",
+    "puremetal": "*",
+    "distanthorizons": "*",
+    "voxy": "*"
+  },
   "suggests": { "modmenu": "*" }
 }

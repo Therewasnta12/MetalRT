@@ -18,12 +18,7 @@ It uses **Apple's Metal Graphics API** to provide a custom Ray Tracing backend o
 
 Please Note, All of these devices have to be on AT LEAST macOS 27 for best experience 
 
-- M1 MacBook Air or later
-- M1 MacBook Pro or Later
-- M1 Max/Ultra Mac Studio or Later
-- M1 Mac Mini or later
-- A18 Pro MacBook Neo or later
-- M5 Pro/Max MacBook Pro with PROLED XDR or later
+Any thing newer than 2020 or is a M1+ :>
 
 ## Features
 Just a small metal ray tracing addon
