@@ -46,6 +46,7 @@ final class Materials {
             rough = 0.45f;
             metal = 1;
         } else if (name.contains("glazed")) rough = 0.06f;
+        else if (name.equals("ice") || name.equals("frosted_ice")) rough = 0.05f;  // clear ice is nearly a mirror
         else if (name.contains("ice") || name.contains("diamond_block") || name.contains("emerald_block")) rough = 0.12f;
         else if (name.contains("obsidian") || name.contains("lapis_block") || name.contains("amethyst")) rough = 0.2f;
         else if (name.startsWith("polished") || name.contains("quartz") || name.contains("prismarine")

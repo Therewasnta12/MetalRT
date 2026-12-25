@@ -189,7 +189,9 @@ final class SceneMesher {
                     int light = state.getLightEmission();
                     // glass is meshed for reflections only: every other ray passes through it
                     boolean glass = name.contains("glass");
-                    boolean cube = state.isSolidRender() || state.getBlock() instanceof LeavesBlock || (glass && !name.contains("pane"));
+                    // see-through ice: packed and blue ice are solid and need no flag
+                    boolean ice = name.equals("ice") || name.equals("frosted_ice");
+                    boolean cube = state.isSolidRender() || state.getBlock() instanceof LeavesBlock || ice || (glass && !name.contains("pane"));
                     boolean open = !cube && state.getCollisionShape(level, pos).isEmpty();
                     boolean liquid = open && !fluid.isEmpty();
                     boolean water = liquid && light == 0;
@@ -226,7 +228,7 @@ final class SceneMesher {
                             if ((quads + 1) * Mesh.STRIDE > out.length) out = Arrays.copyOf(out, out.length * 2);
                             face(out, quads * Mesh.STRIDE, dir, x + x0, y + y0, z + z0, x + x1, y + y1, z + z1);
                             out[quads * Mesh.STRIDE + 12] = color;
-                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (state.getBlock() instanceof LeavesBlock ? 16 : 0) | (glass ? 32 : 0)) << 24);
+                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (state.getBlock() instanceof LeavesBlock ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0)) << 24);
                             quads++;
                         }
                 }

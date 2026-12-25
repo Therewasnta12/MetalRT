@@ -46,14 +46,14 @@ struct Hit {
     float3 n;
     float3 albedo;
     float rough, metal, emit;
-    bool water, leaves, glass;
+    bool water, leaves, glass, ice;
 };
 
 constant float3 FACE_N[6] = {float3(0, -1, 0), float3(0, 1, 0), float3(0, 0, -1),
                              float3(0, 0, 1), float3(-1, 0, 0), float3(1, 0, 0)};
 
 static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool seeGlass = false) {
-    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false};
+    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false, false};
     intersector<triangle_data, instancing> it;
     it.assume_geometry_type(geometry_type::triangle);
     it.force_opacity(forced_opacity::opaque);
@@ -79,6 +79,7 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool s
         h.emit = m.z;
         h.water = water;
         h.glass = glass;
+        h.ice = (flags & 64) != 0;
         h.leaves = (flags & 16) != 0;
         return h;
     }
@@ -367,10 +368,10 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // Snap to the exact block face with a ray from the eye: normals guessed from depth are wrong on outlines,
     // edges and far blocks, and crawl as you move.
     float slack = 0.01 * dist + 0.08;
-    // water doesn't write depth, so this ray also finds a surface in front of what the depth buffer saw
+    // water and ice don't write depth, so this ray also finds a surface in front of what the depth buffer saw
     bool seeWater = u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5;
     Hit surf = trace(s, u.camOff.xyz, v, dist + slack, !seeWater);
-    if (surf.hit && surf.water && surf.t < dist - 0.05) {
+    if (surf.hit && (surf.water || surf.ice) && surf.t < dist - 0.05) {
         dist = surf.t;
         p = u.camOff.xyz + v * dist;
         n = dot(surf.n, v) > 0 ? -surf.n : surf.n;

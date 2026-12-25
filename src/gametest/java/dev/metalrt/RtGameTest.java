@@ -120,6 +120,12 @@ public class RtGameTest implements FabricClientGameTest {
             context.waitTicks(200);
             shot(context, "day-rain");
             server.runCommand("weather clear");
+            // a frozen pool in front of the coloured wall: translucent ice must mirror it
+            server.runCommand("time set 2000");
+            server.runCommand("fill -5 -62 6 5 -62 15 minecraft:water");
+            server.runCommand("fill -5 -61 6 5 -61 15 minecraft:ice");
+            server.runCommand("tp @a 0 -58 2 0 22");
+            views(context, "ice");
             server.runCommand("gamemode spectator @a");
             for (String dimension : new String[] {"the_nether", "the_end"}) {
                 String in = "execute in minecraft:" + dimension + " run ";
