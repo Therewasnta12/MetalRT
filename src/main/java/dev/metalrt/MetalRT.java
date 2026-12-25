@@ -41,6 +41,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private String shader;
     private boolean failed, historyValid;
     private int frameIndex;
+    private long lastFrame;
     private long waveX, waveZ, waveTime;
     private final Matrix4f cleanViewProj = new Matrix4f(), prevCleanViewProj = new Matrix4f();
     private float jitterX, jitterY;  // in clip space, applied to the level projection this frame
@@ -88,7 +89,9 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 mesher.tick(null, null);
                 historyValid = false;
             } else if (mc.player != null) {
+                long start = System.nanoTime();
                 mesher.tick(mc.level, mc.player.blockPosition());
+                Native.timed("cpu.mesher.tick", start);
                 if (Config.get("farRt") == 0 && mc.gui.screen() == null && FarScene.available()) askFarTerrain(mc);
             }
         });
@@ -213,6 +216,14 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         frame = null;
     }
 
+    public static void sectionChanged(int x, int y, int z) {
+        if (instance != null) instance.mesher.changed(x, y, z);
+    }
+
+    static boolean hasFailed() {
+        return instance == null || instance.failed;
+    }
+
     private void fail(String why) {
         failed = true;
         LOG.error("MetalRT disabled: {}", why);
@@ -237,8 +248,14 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         call(encoder, "flush");
         long context = (long) call(encoder, "ctx");
 
+        long start = System.nanoTime();
+        if (lastFrame != 0) Native.timed("frame.interval", lastFrame);
+        lastFrame = start;
         fillUniforms(ctx, mc.level);
+        Native.timed("cpu.uniforms", start);
+        start = System.nanoTime();
         entities.collect(ctx.partialTick(), mesher.originX, mesher.originY, mesher.originZ);
+        Native.timed("cpu.entities", start);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
                 uniforms.position(), 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
                 Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader);
@@ -301,7 +318,18 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 + Math.abs(eyeZ - prevCamera[2]) > 8;  // teleports have no motion to follow
         put(cleanViewProj);
         put(prevCleanViewProj);
-        put(cut ? 1 : 0, 0, 0, 0);
+        put(cut ? 1 : 0, Math.floorMod(mesher.originX, 1024), mesher.originY, Math.floorMod(mesher.originZ, 1024));
+        int lamps = Config.on("lamps") ? Lamps.update(level, mesher.lamps, ctx.partialTick(), eyeX, eyeY, eyeZ,
+                mesher.originX, mesher.originY, mesher.originZ) : 0;
+        // reflections reuse last frame's picture, unless grading it twice would add up
+        boolean ungraded = Config.get("exposure") == 100 && Config.get("saturation") == 100 && Config.get("contrast") == 100
+                && Config.get("vignette") == 0;
+        put(lamps, Config.get("lampShadows"), Lamps.reach, ungraded ? 1 : 0);
+        var probe = Minecraft.getInstance().gameRenderer.mainCamera().attributeProbe();
+        put(probe.getValue(EnvironmentAttributes.SKY_LIGHT_COLOR, ctx.partialTick()),
+                probe.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, ctx.partialTick()));
+        put(probe.getValue(EnvironmentAttributes.BLOCK_LIGHT_TINT, ctx.partialTick()), 1);
+        put(probe.getValue(EnvironmentAttributes.AMBIENT_LIGHT_COLOR, ctx.partialTick()), 1);
         prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);
@@ -389,6 +417,10 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     private void put(float a, float b, float c, float d) {
         uniforms.putFloat(a).putFloat(b).putFloat(c).putFloat(d);
+    }
+
+    private void put(org.joml.Vector3fc color, float scale) {
+        put(color.x() * scale, color.y() * scale, color.z() * scale, 0);
     }
 
     private void put(Matrix4f m) {

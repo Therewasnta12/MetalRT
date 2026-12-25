@@ -1,11 +1,13 @@
 package dev.metalrt;
 
 import com.pebbles_boon.metalrender.render.far.FarKeys;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -19,40 +21,87 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Turns nearby blocks into quads for the acceleration structure. Full cubes, leaves, water and small glowing
  * blocks only.
- * shortcut: block changes are picked up by rescanning (near: under 1 s, far: a few seconds); hook block
- * updates if that lag shows.
+ * Sections are meshed again when Minecraft reports a change in them; a slow rescan catches anything it did not.
  */
 final class SceneMesher {
-    private static final int BUDGET = 8; // already-seen sections rechecked per tick
+    private static final Direction[] DIRECTIONS = Direction.values();
+    private static final int BUDGET = 1; // already-seen sections rechecked per tick, in case a change went unreported
+    private static final long CHANGED_NANOS = 3_000_000; // per tick for sections reported as changed
     private static final long FIRST_PASS_NANOS = 6_000_000; // per tick while there are sections never meshed
     private static final int UPLOAD_EVERY = 5; // ticks
-    private static final int FAR_UPLOAD_EVERY = 60; // far tiles trickle in, and every upload resends everything
+    private static final int FAR_UPLOAD_EVERY = 60; // far tiles trickle in, and every upload resends the materials
     private static final int MAX_QUADS = 3_000_000; // about 500 MB with the acceleration structures
-    // shortcut: every upload resends all quads, so big scenes upload less often; send changed sections only if it stutters
+    // shortcut: every upload resends the materials (8 bytes a quad), so big scenes upload less often
 
-    /** Per quad: 12 position floats (block coords within the section) and 2 data ints, split for bulk copies. */
-    record Mesh(int[] positions, int[] data, int quads, int version) {
+    /**
+     * Per quad: 12 position floats (block coords within the section) and 2 data ints, split for bulk copies.
+     * Sorted by kind: solid, then glass, then water. The version follows the shape only, not the data.
+     * lamps: x, y, z in the section, emitted light 0..1, packed rgb; five floats each.
+     */
+    record Mesh(int[] positions, int[] data, float[] lamps, int quads, int solid, int glass, int version) {
         static final int STRIDE = 14; // while building, both sit interleaved
 
-        static Mesh of(int[] interleaved, int quads, int version) {
-            int[] positions = new int[quads * 12], data = new int[quads * 2];
+        static Mesh of(int[] interleaved, int quads, float[] lamps, int version) {
+            int[] positions = new int[quads * 12], data = new int[quads * 2], start = new int[4];
+            for (int q = 0; q < quads; q++) start[kind(interleaved, q) + 1]++;
+            int solid = start[1], glass = start[2];
+            start[2] += solid;
             for (int q = 0; q < quads; q++) {
-                System.arraycopy(interleaved, q * STRIDE, positions, q * 12, 12);
-                System.arraycopy(interleaved, q * STRIDE + 12, data, q * 2, 2);
+                int to = start[kind(interleaved, q)]++;
+                System.arraycopy(interleaved, q * STRIDE, positions, to * 12, 12);
+                System.arraycopy(interleaved, q * STRIDE + 12, data, to * 2, 2);
             }
-            return new Mesh(positions, data, quads, version);
+            return new Mesh(positions, data, lamps, quads, solid, glass, version);
+        }
+
+        private static int kind(int[] interleaved, int q) {
+            int flags = interleaved[q * STRIDE + 13] >>> 24;
+            return (flags & 1) != 0 ? 2 : (flags & 32) != 0 ? 1 : 0;
+        }
+
+        boolean sameShape(Mesh o) {
+            return solid == o.solid && glass == o.glass && Arrays.equals(positions, o.positions);
         }
     }
 
+    private static final int ROW = 44; // bytes per section in the table
+    /** Block light sources of the uploaded scene, world position: x, y, z, strength, rgb. */
+    final List<float[]> lamps = new ArrayList<>();
+    private Map<Long, Integer> sent = new HashMap<>(); // shape versions the native side holds
     private final Map<Long, Mesh> meshes = new HashMap<>();
     private final ArrayDeque<int[]> queue = new ArrayDeque<>();
+    private final LongLinkedOpenHashSet stale = new LongLinkedOpenHashSet(); // meshed sections that have changed since
+    private final Map<BlockState, Look> looks = new IdentityHashMap<>();
+    private final BlockState[] states = new BlockState[4096]; // the section being meshed
     private ClientLevel level;
+
+    /** What a block state is made of. The same for every block of that state, and slow to find out from its name. */
+    private record Look(String name, boolean glass, boolean ice, boolean leaves, boolean cube, int light, int color) {
+        static Look of(ClientLevel level, BlockState state, BlockPos pos) {
+            String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+            int light = state.getLightEmission();
+            // glass is meshed for reflections and coloured shadows: every other ray passes through it
+            boolean glass = name.contains("glass"), leaves = state.getBlock() instanceof LeavesBlock;
+            // see-through ice: packed and blue ice are solid and need no flag
+            boolean ice = name.equals("ice") || name.equals("frosted_ice");
+            return new Look(name, glass, ice, leaves,
+                    state.isSolidRender() || leaves || ice || (glass && !name.contains("pane")), light,
+                    Materials.color(name, state.getMapColor(level, pos).col, light));
+        }
+    }
+
+    void changed(int x, int y, int z) {
+        long key = SectionPos.asLong(x, y, z);
+        if (meshes.containsKey(key)) stale.add(key);
+    }
     private int radius, ticks;
     private boolean dirty, farDirty, pack;
     private final int[] versions = new int[1];
@@ -84,6 +133,10 @@ final class SceneMesher {
             centre = Long.MIN_VALUE;
             hasScene = false;
             dirty = false;
+            sent.clear();
+            stale.clear();
+            looks.clear();
+            lamps.clear();
             Native.setScene(vertices, data, 0, table, 0);
         }
         if (world == null) return;
@@ -98,13 +151,12 @@ final class SceneMesher {
             dirty = true;
         }
         if (queue.isEmpty()) refill(cx, cy, cz);
-        if (ticks % 8 == 0) {
-            for (int x = -1; x <= 1; x++)
-                for (int y = -1; y <= 1; y++)
-                    for (int z = -1; z <= 1; z++) scan(cx + x, cy + y, cz + z);
+        for (long end = System.nanoTime() + CHANGED_NANOS; !stale.isEmpty() && System.nanoTime() < end; ) {
+            long k = stale.removeFirstLong();
+            if (meshes.containsKey(k)) scan(SectionPos.x(k), SectionPos.y(k), SectionPos.z(k));
         }
         long end = System.nanoTime() + FIRST_PASS_NANOS;
-        for (int i = 0, meshed = 0; i < 2048 && !queue.isEmpty(); i++) {
+        for (int i = 0, meshed = 0; i < (unseen > 0 ? 2048 : 64) && !queue.isEmpty(); i++) {
             if (unseen > 0 ? System.nanoTime() > end : meshed >= BUDGET) break;
             int[] s = queue.poll();
             unseen--;
@@ -118,7 +170,11 @@ final class SceneMesher {
         }
         // the first geometry goes up at once; big scenes then resend less often
         if (dirty && ticks % Math.max(hasScene ? UPLOAD_EVERY : 1, uploaded / 100_000) == 0
-                || farDirty && ticks % FAR_UPLOAD_EVERY == 0) upload(cx, cy, cz);
+                || farDirty && ticks % FAR_UPLOAD_EVERY == 0) {
+            long start = System.nanoTime();
+            upload(cx, cy, cz);
+            Native.timed("cpu.mesher.upload", start);
+        }
     }
 
     /** Only loaded chunks can be meshed, so the render distance bounds the setting. */
@@ -162,36 +218,46 @@ final class SceneMesher {
     private boolean scan(int sx, int sy, int sz) {
         if (sy < level.getMinSectionY() || sy > level.getMaxSectionY() || !level.getChunkSource().hasChunk(sx, sz)) return false;
         LevelChunkSection section = level.getChunk(sx, sz).getSection(level.getSectionIndexFromSectionY(sy));
-        Mesh mesh = section.hasOnlyAir() ? Mesh.of(new int[0], 0, 0) : mesh(section, sx << 4, sy << 4, sz << 4);
+        Mesh mesh = section.hasOnlyAir() ? Mesh.of(new int[0], 0, new float[0], 0) : mesh(section, sx << 4, sy << 4, sz << 4);
         long key = SectionPos.asLong(sx, sy, sz);
         Mesh old = meshes.get(key);
         boolean real = !section.hasOnlyAir();
-        if (old != null && Arrays.equals(old.positions(), mesh.positions()) && Arrays.equals(old.data(), mesh.data()))
-            return real;
+        if (old != null && old.sameShape(mesh)) {
+            if (Arrays.equals(old.data(), mesh.data()) && Arrays.equals(old.lamps(), mesh.lamps())) return real;
+            // only light or colour changed: the acceleration structure can stay
+            mesh = new Mesh(mesh.positions(), mesh.data(), mesh.lamps(), mesh.quads(), mesh.solid(), mesh.glass(), old.version());
+        }
         meshes.put(key, mesh);
         if (old != null || mesh.quads() > 0) dirty = true;
         return real;
     }
 
+    /** The state at a position in or next to the section; outside it the level is asked, which is far slower. */
+    private BlockState stateAt(int x, int y, int z, BlockPos at) {
+        return ((x | y | z) & ~15) == 0 ? states[y << 8 | z << 4 | x] : level.getBlockState(at);
+    }
+
     private Mesh mesh(LevelChunkSection section, int bx, int by, int bz) {
+        long start = System.nanoTime();
+        for (int i = 0; i < 4096; i++) states[i] = section.getBlockState(i & 15, i >> 8, i >> 4 & 15);
         int[] out = new int[256];
         int quads = 0;
+        // neighbouring sources of one colour merge per 4x4x4 cell: a lava lake is not thousands of lights
+        Map<Long, float[]> cells = new LinkedHashMap<>();  // x, y, z sums, light, rgb, count
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         BlockPos.MutableBlockPos next = new BlockPos.MutableBlockPos();
         for (int y = 0; y < 16; y++)
             for (int z = 0; z < 16; z++)
                 for (int x = 0; x < 16; x++) {
-                    BlockState state = section.getBlockState(x, y, z);
+                    BlockState state = states[y << 8 | z << 4 | x];
                     if (state.isAir()) continue;
                     FluidState fluid = state.getFluidState();
                     pos.set(bx + x, by + y, bz + z);
-                    String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
-                    int light = state.getLightEmission();
-                    // glass is meshed for reflections only: every other ray passes through it
-                    boolean glass = name.contains("glass");
-                    // see-through ice: packed and blue ice are solid and need no flag
-                    boolean ice = name.equals("ice") || name.equals("frosted_ice");
-                    boolean cube = state.isSolidRender() || state.getBlock() instanceof LeavesBlock || ice || (glass && !name.contains("pane"));
+                    Look look = looks.get(state);
+                    if (look == null) looks.put(state, look = Look.of(level, state, pos));
+                    String name = look.name();
+                    int light = look.light(), color = look.color();
+                    boolean glass = look.glass(), ice = look.ice(), cube = look.cube();
                     boolean open = !cube && state.getCollisionShape(level, pos).isEmpty();
                     boolean liquid = open && !fluid.isEmpty();
                     boolean water = liquid && light == 0;
@@ -200,24 +266,25 @@ final class SceneMesher {
                             : !open ? state.getShape(level, pos).toAabbs()
                             : light > 0 ? List.of(new AABB(0.35, 0.35, 0.35, 0.65, 0.65, 0.65)) : List.of();
                     if (!cube && !liquid && boxes.isEmpty()) continue;
-                    int color = Materials.color(name, state.getMapColor(level, pos).col, light);
                     int props = Materials.props(name, water, light);
-                    int count = cube || liquid ? 1 : boxes.size();
+                    int count = cube || liquid ? 1 : boxes.size(), before = quads;
                     for (int box = 0; box < count; box++)
-                        for (Direction dir : Direction.values()) {
+                        for (Direction dir : DIRECTIONS) {
                             float x0 = 0, y0 = 0, z0 = 0, x1 = 1, y1 = 1, z1 = 1;
                             if (cube || liquid) {
                                 next.setWithOffset(pos, dir);
                                 // an unloaded neighbour reads as air and would wall off the sea at the edge of the world
                                 if (liquid && !level.getChunkSource().hasChunk(next.getX() >> 4, next.getZ() >> 4)) continue;
-                                BlockState other = level.getBlockState(next);
+                                BlockState other = stateAt(x + dir.getStepX(), y + dir.getStepY(), z + dir.getStepZ(), next);
                                 if (other.isSolidRender() || (liquid && !other.getFluidState().isEmpty())
                                         || (cube && other.getBlock() == state.getBlock())) continue;
+                                color = lit(color, next);
                                 next.setWithOffset(pos, Direction.UP);
-                                if (liquid && !level.getBlockState(next).getFluidState().getType().isSame(fluid.getType()))
+                                if (liquid && !stateAt(x, y + 1, z, next).getFluidState().getType().isSame(fluid.getType()))
                                     y1 = fluid.getOwnHeight();
                             } else {
                                 AABB b = boxes.get(box);
+                                color = lit(color, pos);
                                 x0 = (float) b.minX;
                                 y0 = (float) b.minY;
                                 z0 = (float) b.minZ;
@@ -228,11 +295,37 @@ final class SceneMesher {
                             if ((quads + 1) * Mesh.STRIDE > out.length) out = Arrays.copyOf(out, out.length * 2);
                             face(out, quads * Mesh.STRIDE, dir, x + x0, y + y0, z + z0, x + x1, y + y1, z + z1);
                             out[quads * Mesh.STRIDE + 12] = color;
-                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (state.getBlock() instanceof LeavesBlock ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0)) << 24);
+                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (look.leaves() ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0) | (light > 0 ? 128 : 0)) << 24);
                             quads++;
                         }
+                    if (light > 0 && quads > before) {  // only sources with a visible face
+                        int rgb = Materials.lightColor(name);
+                        float[] c = cells.computeIfAbsent((long) rgb << 12 | (x >> 2) << 8 | (y >> 2) << 4 | z >> 2,
+                                k -> new float[6]);
+                        c[0] += x + 0.5f;
+                        c[1] += y + (boxes.isEmpty() ? 0.5f : (float) Math.min(boxes.get(0).maxY + 0.05, 0.7));
+                        c[2] += z + 0.5f;
+                        c[3] = Math.max(c[3], light / 15f);
+                        c[4] = rgb;
+                        c[5]++;
+                    }
                 }
-        return Mesh.of(out, quads, ++versions[0]);
+        float[] lamps = new float[cells.size() * 5];
+        int at = 0;
+        for (float[] c : cells.values()) {
+            lamps[at++] = c[0] / c[5];
+            lamps[at++] = c[1] / c[5];
+            lamps[at++] = c[2] / c[5];
+            lamps[at++] = c[3] * Math.min((float) Math.sqrt(c[5]), 2);
+            lamps[at++] = c[4];
+        }
+        Native.timed("cpu.mesher.section", start);
+        return Mesh.of(out, quads, lamps, ++versions[0]);
+    }
+
+    /** Vanilla's light in front of a face goes in the colour's top byte. */
+    private int lit(int color, BlockPos at) {
+        return color & 0xFFFFFF | level.getBrightness(LightLayer.SKY, at) << 28 | level.getBrightness(LightLayer.BLOCK, at) << 24;
     }
 
     /** Four corners of one box face; Direction order matches FACE_N in rt.metal. */
@@ -277,11 +370,14 @@ final class SceneMesher {
             reach = (float) Math.sqrt(sq(SectionPos.x(k) - cx) + sq(SectionPos.y(k) - cy) + sq(SectionPos.z(k) - cz)) * 16;
         }
         if (farUsed > 0) reach = Math.max(reach, farBlocks());
-        if (vertices.capacity() < uploaded * 48) {
-            vertices = direct(uploaded * 60);
-            data = direct(uploaded * 10);
-        }
-        if (table.capacity() < (used + farUsed) * 32) table = direct((used + farUsed) * 40);
+        // corners are nearly all of the data and rarely change: send them only for sections that did
+        int fresh = 0;
+        for (var e : sorted.subList(0, used)) if (changed(e.getKey(), e.getValue())) fresh += e.getValue().quads();
+        for (var e : distant.subList(0, farUsed)) if (changed(e.getKey(), e.getValue().mesh())) fresh += e.getValue().mesh().quads();
+        if (vertices.capacity() < fresh * 48) vertices = direct(fresh * 60);
+        if (data.capacity() < uploaded * 8) data = direct(uploaded * 10);
+        if (table.capacity() < (used + farUsed) * ROW) table = direct((used + farUsed) * ROW * 5 / 4);
+        Map<Long, Integer> next = new HashMap<>();
         vertices.clear(); // position 0 and full limit, so the int views cover the whole buffer
         data.clear();
         table.clear();
@@ -289,7 +385,13 @@ final class SceneMesher {
         originX = cx << 4;
         originY = cy << 4;
         originZ = cz << 4;
+        lamps.clear();
         for (var e : sorted.subList(0, used)) {
+            float[] l = e.getValue().lamps();
+            for (int i = 0; i < l.length; i += 5)
+                lamps.add(new float[] { (SectionPos.x(e.getKey()) << 4) + l[i], (SectionPos.y(e.getKey()) << 4) + l[i + 1],
+                        (SectionPos.z(e.getKey()) << 4) + l[i + 2], l[i + 3], l[i + 4] });
+            next.put(e.getKey(), e.getValue().version());
             float ox = (SectionPos.x(e.getKey()) - cx) << 4;
             float oy = (SectionPos.y(e.getKey()) - cy) << 4;
             float oz = (SectionPos.z(e.getKey()) - cz) << 4;
@@ -299,21 +401,32 @@ final class SceneMesher {
         for (var e : distant.subList(0, farUsed)) {
             Mesh mesh = e.getValue().mesh();
             if (mesh.quads() == 0) continue;
+            next.put(e.getKey(), mesh.version());
             first = put(e.getKey(), mesh, first, FarKeys.originX(e.getKey()) - originX, level.getMinY() - originY,
                     FarKeys.originZ(e.getKey()) - originZ);
             sections++;
         }
         this.sections = sections;
         Native.setScene(vertices, data, uploaded, table, sections);
+        sent = next;
         hasScene = uploaded > 0;
     }
 
+    private boolean changed(long key, Mesh mesh) {
+        Integer version = sent.get(key);
+        return version == null || version != mesh.version();
+    }
+
     private int put(long key, Mesh mesh, int first, float ox, float oy, float oz) {
+        boolean changed = changed(key, mesh);
         table.putInt((int) (key >>> 32)).putInt((int) key).putInt(mesh.version()).putInt(first)
-                .putInt(mesh.quads()).putFloat(ox).putFloat(oy).putFloat(oz);
-        int at = first * 48;
-        vertices.asIntBuffer().put(at / 4, mesh.positions()); // the view starts at byte 0: nothing moves its position
-        data.asIntBuffer().put(first * 2, mesh.data());
+                .putInt(mesh.quads()).putFloat(ox).putFloat(oy).putFloat(oz)
+                .putInt(mesh.solid()).putInt(mesh.glass()).putInt(changed ? vertices.position() / 48 : -1);
+        if (changed) {
+            vertices.asIntBuffer().put(mesh.positions());
+            vertices.position(vertices.position() + mesh.quads() * 48);
+        }
+        data.asIntBuffer().put(first * 2, mesh.data()); // the view starts at byte 0: nothing moves its position
         return first + mesh.quads();
     }
 }

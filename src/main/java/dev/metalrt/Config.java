@@ -53,14 +53,19 @@ final class Config {
         toggle("f3", "Show info in F3", true, "");
         choice("debug", "Debug view", 0, "Show one layer of the effect.",
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
-                "Interpolated frame");
+                "Interpolated frame", "Colored lights");
 
         section = "Global illumination";
-        slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion.");
-        slider("rays", "Rays per pixel", 1, 10, 1, "", "Less noise, slower.");
+        slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion, 1 stops after one bounce. From 2 on light keeps bouncing, at the same cost.");
+        slider("rays", "Rays per pixel", 1, 10, 1, "", "Less noise, slower. Settled parts of the picture need only one.");
         slider("gi", "Bounce light strength", 0, 300, 100, "%", "");
         slider("sky", "Sky light strength", 0, 200, 40, "%", "");
         slider("emissive", "Glowing block strength", 0, 300, 100, "%", "Torches, lava, glowstone and so on.");
+
+        section = "Colored lights";
+        toggle("lamps", "Colored dynamic lights", true, "Every light source, held ones too, lights and shadows in its own colour.");
+        slider("lampLimit", "Light source limit", 16, 256, 64, "", "The ones nearest you. Lower is slightly faster.");
+        slider("lampShadows", "Light samples per pixel", 1, 4, 2, "", "Shadow rays towards light sources. Less noise, slower.");
 
         section = "Ambient occlusion";
         slider("ao", "AO strength", 0, 100, 70, "%", "");

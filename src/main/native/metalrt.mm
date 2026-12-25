@@ -24,14 +24,25 @@ static uint64_t gEventValue = 0;
 
 static id<MTLAccelerationStructure> gAccel;
 static id<MTLBuffer> gQuads;
-static std::vector<float> gPendingVerts;
+// corners of the sections that changed since the last build, by section key
+struct Corners {
+    int32_t version;
+    std::vector<float> verts;
+};
+static std::unordered_map<uint64_t, Corners> gPendingVerts;
 static std::vector<uint32_t> gPendingQuads;
-// per section: key (2), version, first quad, quad count, offset from the scene origin (3 floats)
+// per section: key (2), version, first quad, quad count, offset from the scene origin (3 floats), how many of the
+// quads are solid, how many glass (the rest is water), first quad in the sent corners or -1 if they are unchanged
+static const int kSection = 11;
 static std::vector<int32_t> gPendingSections;
 struct Blas {
     int32_t version;
-    id<MTLAccelerationStructure> accel;
+    id<MTLAccelerationStructure> accel[3];  // solid, glass, water; nil where there is none
 };
+static id<MTLResidencySet> gSceneResident;  // the scene's structures: thousands, so only touched when it changes
+static id<MTLBuffer> gCells;  // light remembered per block face, see Cell in rt.metal
+static const NSUInteger kCells = 512 * 512, kCellBytes = 40;
+static std::vector<float> gLights;  // this frame's light list, eight floats each
 static std::unordered_map<uint64_t, Blas> gSections;
 static NSArray<id<MTLAccelerationStructure>> *gUsed;  // everything the instance structure points at
 static bool gPending = false;
@@ -58,6 +69,13 @@ static void sample(const std::string &name, double value) {
     auto &v = gSamples[name];
     if (v.size() < 4096) v.push_back(value);
 }
+static double now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+// CPU milliseconds until the end of the enclosing block
+struct Timed {
+    const char *name;
+    double start = now();
+    ~Timed() { if (gProfile) sample(name, now() - start); }
+};
 static Frame gFrames[3];
 static int gFrame = 0;
 static id<MTLSharedEvent> gFrameDone;
@@ -111,7 +129,7 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     gEvent = [device newSharedEvent];
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
-    table.maxBufferBindCount = 6;
+    table.maxBufferBindCount = 8;
     table.maxTextureBindCount = 12;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
@@ -131,6 +149,8 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
         }
     }
     gFrameDone = [device newSharedEvent];
+    gCells = [device newBufferWithLength:kCells * kCellBytes options:MTLResourceStorageModePrivate];
+    if (!gCells) return @"could not create the light cache";
     for (Frame &f : gExtra) {
         f.allocator = [device newCommandAllocator];
         f.cb = [device newCommandBuffer];
@@ -144,13 +164,16 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
 // Built with the classic API: M1 and M2 refuse Metal 4 structure builds, but their Metal 4 queue can trace these.
 // One structure per chunk section, so a change only rebuilds that section, plus a small instance structure over them.
 static void buildScene(id<MTLCommandBuffer> cb) {
+    Timed timed{"cpu.buildScene"};
     gPending = false;
     gAccel = nil;  // command buffers in flight keep their own references
     gQuads = nil;
     gUsed = nil;
-    size_t count = gPendingSections.size() / 8;
+    size_t count = gPendingSections.size() / kSection;
     if (!count) {
         gSections.clear();
+        gPendingVerts.clear();
+        gSceneResident = nil;
         return;
     }
 
@@ -161,7 +184,7 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     NSMutableArray<id<MTLAccelerationStructure>> *targets = [NSMutableArray new];
     std::vector<NSUInteger> offsets;
     NSUInteger scratchSize = 0, maxQuads = 0;
-    for (size_t i = 0; i < count; i++) maxQuads = MAX(maxQuads, (NSUInteger)gPendingSections[i * 8 + 4]);
+    for (size_t i = 0; i < count; i++) maxQuads = MAX(maxQuads, (NSUInteger)gPendingSections[i * kSection + 4]);
 
     id<MTLBuffer> indices = [gDevice newBufferWithLength:maxQuads * 24 options:MTLResourceStorageModeShared];
     if (!indices) return;
@@ -172,47 +195,58 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     }
 
     for (size_t i = 0; i < count; i++) {
-        const int32_t *s = &gPendingSections[i * 8];
+        const int32_t *s = &gPendingSections[i * kSection];
         uint64_t key = (uint64_t)(uint32_t)s[0] << 32 | (uint32_t)s[1];
-        NSUInteger first = s[3], quads = s[4];
+        // each kind gets its own structure and mask bit: rays that ignore water or glass never enter it
+        const NSUInteger counts[3] = {(NSUInteger)s[8], (NSUInteger)s[9], (NSUInteger)(s[4] - s[8] - s[9])};
         auto old = gSections.find(key);
-        id<MTLAccelerationStructure> accel = old != gSections.end() && old->second.version == s[2] ? old->second.accel : nil;
-        if (!accel) {
-            id<MTLBuffer> verts = [gDevice newBufferWithBytes:gPendingVerts.data() + first * 12 length:quads * 48 options:MTLResourceStorageModeShared];
-            MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-            geo.vertexBuffer = verts;
-            geo.vertexStride = 12;
-            geo.indexBuffer = indices;
-            geo.indexType = MTLIndexTypeUInt32;
-            geo.triangleCount = quads * 2;
-            geo.opaque = YES;
-            MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-            desc.geometryDescriptors = @[ geo ];
-            MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:desc];
-            accel = [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-            if (!verts || !accel) return;
-            [descs addObject:desc];
-            [targets addObject:accel];
-            offsets.push_back(scratchSize);
-            scratchSize += (sizes.buildScratchBufferSize + 255) & ~(NSUInteger)255;
-        }
-        next[key] = {s[2], accel};
-
-        MTLAccelerationStructureUserIDInstanceDescriptor inst = {};
-        for (int c = 0; c < 3; c++) inst.transformationMatrix.columns[c].elements[c] = 1;
-        memcpy(&inst.transformationMatrix.columns[3], s + 5, 12);
-        inst.options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        inst.mask = 1;  // bit 2 as well when the section holds glass, so the pane ray can skip the rest
-        for (NSUInteger q = first; q < first + quads; q++)
-            if (gPendingQuads[q * 2 + 1] >> 24 & 32) {
-                inst.mask = 3;
-                break;
+        Blas blas = {s[2], {nil, nil, nil}};
+        if (old != gSections.end() && old->second.version == s[2]) blas = old->second;
+        else {
+            auto sent = gPendingVerts.find(key);
+            if (sent == gPendingVerts.end() || sent->second.version != s[2]) continue;
+            id<MTLBuffer> verts = [gDevice newBufferWithBytes:sent->second.verts.data() length:sent->second.verts.size() * 4
+                                                      options:MTLResourceStorageModeShared];
+            NSUInteger at = 0;
+            for (int kind = 0; kind < 3; at += counts[kind++]) {
+                if (!counts[kind]) continue;
+                MTLAccelerationStructureTriangleGeometryDescriptor *geo = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                geo.vertexBuffer = verts;
+                geo.vertexBufferOffset = at * 48;
+                geo.vertexStride = 12;
+                geo.indexBuffer = indices;
+                geo.indexType = MTLIndexTypeUInt32;
+                geo.triangleCount = counts[kind] * 2;
+                geo.opaque = YES;
+                MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                desc.geometryDescriptors = @[ geo ];
+                MTLAccelerationStructureSizes sizes = [gDevice accelerationStructureSizesWithDescriptor:desc];
+                id<MTLAccelerationStructure> accel = [gDevice newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                if (!verts || !accel) return;
+                blas.accel[kind] = accel;
+                [descs addObject:desc];
+                [targets addObject:accel];
+                offsets.push_back(scratchSize);
+                scratchSize += (sizes.buildScratchBufferSize + 255) & ~(NSUInteger)255;
             }
-        inst.accelerationStructureIndex = (uint32_t)used.count;
-        inst.userID = (uint32_t)first;  // where this section's quad data starts
-        instances.push_back(inst);
-        [used addObject:accel];
+        }
+        next[key] = blas;
+
+        NSUInteger first = s[3];
+        for (int kind = 0; kind < 3; first += counts[kind++]) {
+            if (!blas.accel[kind]) continue;
+            MTLAccelerationStructureUserIDInstanceDescriptor inst = {};
+            for (int c = 0; c < 3; c++) inst.transformationMatrix.columns[c].elements[c] = 1;
+            memcpy(&inst.transformationMatrix.columns[3], s + 5, 12);
+            inst.options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+            inst.mask = 1 << kind;
+            inst.accelerationStructureIndex = (uint32_t)used.count;
+            inst.userID = (uint32_t)first;  // where this structure's quad data starts
+            instances.push_back(inst);
+            [used addObject:blas.accel[kind]];
+        }
     }
+    if (instances.empty()) return;
 
     MTLInstanceAccelerationStructureDescriptor *top = [MTLInstanceAccelerationStructureDescriptor descriptor];
     top.instancedAccelerationStructures = used;
@@ -239,6 +273,12 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     [enc endEncoding];
     gSections = std::move(next);
     gUsed = used;
+    gPendingVerts.clear();
+    gSceneResident = [gDevice newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    for (id<MTLAllocation> a in used) [gSceneResident addAllocation:a];
+    [gSceneResident addAllocation:accel];
+    [gSceneResident addAllocation:data];
+    [gSceneResident commit];
     gAccel = accel;
     gQuads = data;
 }
@@ -345,11 +385,13 @@ static void collect(Frame &f) {
 
 static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<MTLTexture> sizeOf,
                 NSArray<id<MTLTexture>> *textures, int constant = 0) {
+    id<MTLComputePipelineState> pipe = (gUseA ? gPipesA : gPipes)[name];
+    if (!pipe) return;  // the older shader of an A/B run has no such pass
     for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
     int slot = 0;
     while (slot < 5 && kConstants[slot] != constant) slot++;
     [gTable setAddress:f.constants.gpuAddress + 1024 + 16 * slot atIndex:2];
-    [enc setComputePipelineState:(gUseA ? gPipesA : gPipes)[name]];
+    [enc setComputePipelineState:pipe];
     [enc setArgumentTable:gTable];
     [enc dispatchThreads:MTLSizeMake(sizeOf.width, sizeOf.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     barrier(enc);
@@ -369,13 +411,23 @@ static void copy(id<MTL4ComputeCommandEncoder> enc, NSArray<id<MTLTexture>> *fro
 
 extern "C" JNIEXPORT void JNICALL JNI(setScene)(JNIEnv *env, jclass, jobject verts, jobject quads, jint quadCount,
                                               jobject sections, jint sectionCount) {
+    Timed timed{"cpu.setScene"};
     float *v = (float *)env->GetDirectBufferAddress(verts);
     uint32_t *q = (uint32_t *)env->GetDirectBufferAddress(quads);
-    gPendingVerts.assign(v, v + (size_t)quadCount * 12);
     gPendingQuads.assign(q, q + (size_t)quadCount * 2);
     int32_t *s = (int32_t *)env->GetDirectBufferAddress(sections);
-    gPendingSections.assign(s, s + (size_t)sectionCount * 8);
+    gPendingSections.assign(s, s + (size_t)sectionCount * kSection);
+    if (!sectionCount) gPendingVerts.clear();
+    for (jint i = 0; i < sectionCount; i++, s += kSection)
+        if (s[10] >= 0)
+            gPendingVerts[(uint64_t)(uint32_t)s[0] << 32 | (uint32_t)s[1]] =
+                    {s[2], std::vector<float>(v + (size_t)s[10] * 12, v + ((size_t)s[10] + s[4]) * 12)};
     gPending = true;
+}
+
+extern "C" JNIEXPORT void JNICALL JNI(setLights)(JNIEnv *env, jclass, jobject lights, jint count) {
+    float *v = (float *)env->GetDirectBufferAddress(lights);
+    gLights.assign(v, v + (size_t)count * 8);
 }
 
 extern "C" JNIEXPORT void JNICALL JNI(setEntities)(JNIEnv *env, jclass, jobject verts, jobject before, jint quadCount) {
@@ -477,6 +529,13 @@ extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
     return env->NewStringUTF(out.c_str());
 }
 
+extern "C" JNIEXPORT void JNICALL JNI(sample)(JNIEnv *env, jclass, jstring name, jdouble ms) {
+    if (!gProfile) return;
+    const char *text = env->GetStringUTFChars(name, nullptr);
+    sample(text, ms);
+    env->ReleaseStringUTFChars(name, text);
+}
+
 extern "C" JNIEXPORT jfloat JNICALL JNI(interpMillis)(JNIEnv *, jclass) { return gInterpMs; }
 extern "C" JNIEXPORT jfloat JNICALL JNI(gpuMillis)(JNIEnv *, jclass) { return gGpuMs; }
 
@@ -520,6 +579,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             return nullptr;
         }
         id<MTLAccelerationStructure> entities = buildEntities(build);
+        if (gLights.empty()) gLights.assign(8, 0.0f);  // never zero length; the uniforms say how many count
+        id<MTLBuffer> lights = [gDevice newBufferWithBytes:gLights.data() length:gLights.size() * 4
+                                                   options:MTLResourceStorageModeShared];
         if (gEntityPrev.empty()) gEntityPrev.assign(12, 0.0f);
         id<MTLBuffer> before = [gDevice newBufferWithBytes:gEntityPrev.data() length:gEntityPrev.size() * 4
                                                    options:MTLResourceStorageModeShared];
@@ -533,7 +595,11 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
 
         Frame &f = gFrames[gFrame = (gFrame + 1) % 3];
         // maxed settings can be very slow: skip the effect for this frame rather than switching it off for good
-        if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:4000]) return nullptr;
+        {
+            Timed timed{"cpu.waitForGpu"};
+            if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:4000]) return nullptr;
+        }
+        Timed encode{"cpu.encode"};
         if (gProfile) collect(f);
         [f.allocator reset];
         memcpy(f.constants.contents, u, sizeof(u));
@@ -541,24 +607,24 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         gHeight = color.height;
 
         static uint64_t frames = 0;
-        gUseA = gPipesA && (frames++ / 16) % 2 == 0;
+        gUseA = gPipesA && (getenv("METALRT_AB_ONLY") || (frames++ / 16) % 2 == 0);  // only: pictures from the older shader
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
         NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
-            gBloom[1], gMat, gAccel, gQuads, entities, before ]];
+            gBloom[1], gMat, entities, before, lights, gCells ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
         [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
         [keep addObjectsFromArray:@[ gSpec[0], gSpec[1], gSpec[2], gSpec[3], gSpecGeom[0], gSpecGeom[1] ]];
         [keep addObjectsFromArray:@[ gMotion[0], gMotion[1], gWorld[0], gWorld[1], gTaa[0], gTaa[1], gInterp ]];
-        [keep addObjectsFromArray:gUsed];
-        f.keep = keep;
         [f.resident removeAllAllocations];
         for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
         [f.resident addAllocation:f.constants];
         [f.resident commit];
+        f.keep = @[ keep, gUsed, gAccel, gQuads, gSceneResident ];
 
         [f.cb beginCommandBufferWithAllocator:f.allocator];
         [f.cb useResidencySet:f.resident];
+        [f.cb useResidencySet:gSceneResident];
         id<MTL4ComputeCommandEncoder> enc = [f.cb computeCommandEncoder];
         // wait for the world MetalRender has drawn earlier on this same queue
         [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit
@@ -568,13 +634,17 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [gTable setAddress:gQuads.gpuAddress atIndex:3];
         [gTable setResource:entities.gpuResourceID atBufferIndex:4];
         [gTable setAddress:before.gpuAddress atIndex:5];
+        [gTable setAddress:gCells.gpuAddress atIndex:6];
+        [gTable setAddress:lights.gpuAddress atIndex:7];
 
         stamp(enc, f, "start");
         copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
         stamp(enc, f, "copy.in");
         run(enc, f, @"waveKernel", gWave[0], @[ gWave[old], gWave[cur], gField ]);
+        run(enc, f, @"resolveKernel", gField, @[]);  // one thread per cell of the light cache
         if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
-        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField ]);
+        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField,
+            gCount[old], gGeom[old] ]);
         run(enc, f, @"temporalKernel", gMat,
             @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur], gCount[old], gCount[cur] ]);
 
@@ -586,7 +656,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             l = ol;
             r = orf;
         }
-        run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur] ]);
+        run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],
+            gGeom[cur], gMat, gWorld[old], gSpec[old], gSpecGeom[old] ]);
         run(enc, f, @"reflectTemporalKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
         id<MTLTexture> spec = gSpec[cur];  // stays unfiltered as next frame's history
         if (denoise > 0) {
@@ -626,7 +697,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [f.cb endCommandBuffer];
 
         MTL4CommitOptions *options = [MTL4CommitOptions new];
+        double committed = now();
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+            if (gProfile) sample("latency.commit-to-done", now() - committed);  // queueing included
             if (done.error) fprintf(stderr, "MetalRT: %s\n", done.error.localizedDescription.UTF8String);
             gGpuMs = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
             if (gProfile) sample("total.commit", gGpuMs);

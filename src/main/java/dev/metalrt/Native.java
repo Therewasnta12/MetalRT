@@ -9,7 +9,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
 final class Native {
+    /** Vertices only for sections whose table row says where theirs start; the others keep what was sent before. */
     static native void setScene(ByteBuffer vertices, ByteBuffer quads, int quadCount, ByteBuffer sections, int sectionCount);
+
+    static native void setLights(ByteBuffer lights, int count);
 
     static native void setEntities(ByteBuffer vertices, ByteBuffer before, int quadCount);
 
@@ -23,6 +26,15 @@ final class Native {
 
     /** Per-pass GPU times since the last call; empty unless started with METALRT_PROFILE=1. */
     static native String profile();
+
+    static final boolean PROFILE = System.getenv("METALRT_PROFILE") != null;
+
+    private static native void sample(String name, double ms);
+
+    /** Adds the CPU time since start (System.nanoTime) to the profile. */
+    static void timed(String name, long start) {
+        if (PROFILE) sample(name, (System.nanoTime() - start) / 1e6);
+    }
 
     static native String render(long mrContext, long colorTexture, long depthTexture, ByteBuffer uniforms, int uniformBytes,
             int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean bloom,

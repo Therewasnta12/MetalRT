@@ -2,6 +2,7 @@ package dev.metalrt;
 
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 
 /** Per-pass GPU timings on seeded terrain. Run with METALRT_PROFILE=1 ./gradlew runClientGameTest --no-daemon. */
@@ -24,30 +25,28 @@ public class BenchGameTest implements FabricClientGameTest {
                     "gamerule minecraft:advance_weather false", "weather clear", "time set 3000", "tp @a 0 110 0 0 25" }) {
                 server.runCommand(c);
             }
+            String only = System.getenv("METALRT_BENCH");  // "hall" or "terrain" runs just that scene
+            if ("hall".equals(only)) {
+                hall(context, server);
+                return;
+            }
+            if ("smoke".equals(only)) {
+                smoke(context, server);
+                return;
+            }
             context.waitTicks(200);
             // water, glass and metal in view, so every effect has something to do
             server.runCommand("execute positioned 0 0 14 positioned over world_surface run fill ~-8 ~-1 ~-4 ~8 ~-1 ~8 minecraft:water");
             server.runCommand("execute positioned 0 0 24 positioned over world_surface run fill ~-6 ~ ~ ~-2 ~5 ~ minecraft:iron_block");
             server.runCommand("execute positioned 0 0 24 positioned over world_surface run fill ~2 ~ ~ ~6 ~5 ~ minecraft:glass");
             server.runCommand("execute positioned 0 0 0 positioned over world_surface run tp @a ~ ~9 ~ 0 24");
-            context.waitTicks(900);  // the mesher has to see every section once
-            measure(context, "warmup");
-            measure(context, "full");
-            for (String debug : new String[] { "0", "1", "2", "3", "4" }) {
-                Config.set("debug", Integer.parseInt(debug));
-                context.waitTicks(100);
-                context.takeScreenshot("bench-view" + debug);
-            }
-            Config.set("debug", 0);
-            for (String change : new String[] { "lightBounces=0", "shadows=0", "reflections=0" }) {
-                String key = change.split("=")[0];
-                int was = Config.get(key);
-                apply(change);
-                measure(context, change);
-                Config.set(key, was);
-            }
-            measure(context, "full-again");
+            context.waitTicks(500);  // the mesher has to see every section once
+            measure(context, "terrain");
+            shots(context, "terrain");
+            if (only == null) hall(context, server);
             // flying: how often structures are rebuilt
+            server.runCommand("tp @a 0 90 0 0 24");
+            context.waitTicks(400);
             context.runOnClient(mc -> Native.profile());
             for (int i = 1; i <= 40; i++) {
                 server.runCommand("execute as @a at @s run tp @s ~ ~ ~2");
@@ -57,6 +56,86 @@ public class BenchGameTest implements FabricClientGameTest {
         }
     }
 
+    /** Every switch still renders: none may turn ray tracing off or break the picture. */
+    private static void smoke(ClientGameTestContext context, TestServerContext server) {
+        buildHall(context, server);
+        for (String change : new String[] { "renderScale=0", "renderScale=1", "reflections=0", "water=0", "pbr=0", "reflQuality=0",
+                "lamps=0", "lampShadows=4", "shadows=0", "shadows=1", "lightBounces=0", "lightBounces=1", "rays=10", "denoiser=0", "denoise=0",
+                "aaMode=1", "frameGen=1", "antiAlias=0", "bloom=0", "exposure=150", "debug=7", "enabled=0" }) {
+            String key = change.split("=")[0];
+            int was = Config.get(key);
+            apply(change);
+            context.waitTicks(25);
+            Config.set(key, was);
+            if (MetalRT.hasFailed()) throw new AssertionError(change + " disabled ray tracing");
+        }
+        // a changed block must reach the acceleration structure, and only its section may be sent again
+        context.waitTicks(20);
+        context.runOnClient(mc -> Native.profile());
+        server.runCommand("fill -2 181 -4 2 183 -4 red_wool");
+        context.waitTicks(60);
+        String profile = context.computeOnClient(mc -> Native.profile());
+        System.out.println("SMOKE " + profile + "END");
+        // "name median p95 samples": the highest count is what matters
+        if (profile.lines().noneMatch(l -> l.startsWith("count.blasBuilt") && Double.parseDouble(l.trim().split("\\s+")[2]) > 0)) throw new AssertionError("the new wall never reached the scene");
+    }
+
+    private static void buildHall(ClientGameTestContext context, TestServerContext server) {
+        context.waitTicks(80);  // fill does nothing where chunks are not loaded yet
+        for (String c : new String[] {
+                "fill -16 180 -16 16 180 16 iron_block", "fill -16 181 -16 16 192 -16 gold_block",
+                "fill -16 181 16 16 192 16 polished_andesite", "fill -16 181 -16 -16 192 16 packed_ice",
+                "fill 16 181 -16 16 192 16 red_concrete", "fill -16 193 -16 16 193 16 stone",
+                "fill -6 193 -6 6 193 6 air", "fill -6 193 -6 6 193 -1 red_stained_glass",
+                "fill -12 180 2 -4 180 12 water", "fill -12 179 2 -4 179 12 prismarine",
+                "fill 4 181 4 4 186 12 glass", "fill 6 181 -8 10 184 -8 diamond_block", "fill 8 181 0 10 181 2 ice",
+                "fill -10 181 -10 -10 186 -10 copper_block", "fill -4 181 -10 -4 186 -10 obsidian",
+                "setblock 12 181 12 soul_torch", "setblock 0 181 14 redstone_torch", "setblock -14 181 -4 torch",
+                "setblock 14 181 -14 sea_lantern", "setblock -14 181 -14 shroomlight",
+                "summon cow 0 181 4 {NoAI:1b,Silent:1b}", "summon sheep 3 181 8 {NoAI:1b,Silent:1b}",
+                "tp @a 2 183.5 -12 25 14" }) server.runCommand(c);
+        context.waitTicks(200);
+        if (context.computeOnClient(mc -> mc.level.getBlockState(new net.minecraft.core.BlockPos(0, 180, 0)).isAir()))
+            throw new AssertionError("the hall was not built");
+    }
+
+    /** A closed room of mirrors, ice, glass, water and coloured lights: most reflections find something off screen. */
+    private static void hall(ClientGameTestContext context, TestServerContext server) {
+        buildHall(context, server);
+        if (System.getenv("METALRT_AB") != null && System.getenv("METALRT_SHOTS") == null) {  // a quick shader comparison
+            Config.set("renderScale", 1);
+            measure(context, "hall scale 1");
+            return;
+        }
+        for (int scale : new int[] { 2, 1 }) {
+            Config.set("renderScale", scale);
+            measure(context, "hall scale " + scale);
+        }
+        Config.set("renderScale", 1);
+        shots(context, "hall");
+        for (String change : new String[] { "lightBounces=0", "reflections=0" }) {
+            int was = Config.get(change.split("=")[0]);
+            apply(change);
+            if (System.getenv("METALRT_SHOTS") == null) measure(context, "hall scale 1 " + change);
+            Config.set(change.split("=")[0], was);
+        }
+        server.runCommand("time set 18000");
+        context.waitTicks(40);
+        shots(context, "hall-night");
+        server.runCommand("time set 3000");
+        Config.set("renderScale", 2);
+    }
+
+    private static void shots(ClientGameTestContext context, String name) {
+        if (System.getenv("METALRT_SHOTS") == null) return;
+        for (int view : new int[] { 0, 1, 2, 3, 4, 8 }) {
+            Config.set("debug", view);
+            context.waitTicks(view == 0 ? 60 : 6);  // the layers behind a view have settled already
+            context.takeScreenshot(name + "-view" + view);
+        }
+        Config.set("debug", 0);
+    }
+
     private static void apply(String settings) {
         for (String s : settings.split(" ")) Config.set(s.split("=")[0], Integer.parseInt(s.split("=")[1]));
     }
@@ -64,7 +143,8 @@ public class BenchGameTest implements FabricClientGameTest {
     private static void measure(ClientGameTestContext context, String name) {
         context.waitTicks(60);
         context.runOnClient(mc -> Native.profile());
-        context.waitTicks(640);
+        if (System.getenv("METALRT_SHOTS") != null) return;  // pictures only
+        context.waitTicks(120);  // the game ticks at most once a frame, so this is at least 120 frames
         report(context, name);
     }
 
