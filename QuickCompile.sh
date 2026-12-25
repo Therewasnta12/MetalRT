@@ -1,8 +1,6 @@
-```bash
-#!/bin/bash
 
-# MetalRT Quick Build Announcer
-# Incremental build — no unnecessary clean
+cat > quickcompile.sh <<'EOF'
+#!/bin/bash
 
 MESSAGES=(
     "starting engine (I hope)"
@@ -44,8 +42,8 @@ echo "========================================"
 
 if [ $RESULT -eq 0 ]; then
     echo "[MetalRT] BUILD SUCCESSFUL!"
-    echo "[MetalRT] The pixels have been manufactured."
-    echo "[MetalRT] Your Mac lives to render another day."
+    echo "[MetalRT] The pixels are back."
+    echo "[MetalRT] Your Mac lives."
 else
     echo "[MetalRT] BUILD FAILED!"
     echo "[MetalRT] Usagi is coming to eat your fridge in 3 days."
