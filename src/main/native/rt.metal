@@ -21,7 +21,7 @@ struct Uniforms {
     float4 p5;          // waterReflections, contrast, vignette, eye in water
     float4 p6;          // world wrap x, world wrap z, seconds, shadowMapExtent
     float4 p7;          // waves, caustics, god rays, leaf translucency
-    float4 p8;          // emissive bloom, wave height, shadow rays
+    float4 p8;          // emissive bloom, wave height, shadow rays, scene has glass
     float4 p9;          // water grid: offset from camera, cells moved
     float4 p10;         // water step seconds, sea level ray height, impulse count
     float4 imp[12];     // swimmers: offset from camera, strength, radius
@@ -29,7 +29,7 @@ struct Uniforms {
     float4x4 prevCleanViewProj;
     float4 info;                 // x 1 = drop anti-aliasing history, yzw scene origin in the world (x and z mod 1024)
     float4 p11;         // light count, light samples per pixel, distance up to which every source is in the list, 1 = last frame's picture is ungraded
-    float4 skyLight;    // vanilla's light map: what full sky light adds
+    float4 skyLight;    // vanilla's light map: what full sky light adds; w 1 = reflections were upscaled by MetalFX
     float4 blockLight;  // the same for full block light
     float4 ambient;
     float4 p12;         // -, glass reflections, water absorption, reflections are averaged over frames
@@ -942,7 +942,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     }
 
     float3 lamp = 0;
-    if (sun > 0 && mode != 0 && sunUp(u) && !distant) {
+    if (sun > 0 && mode != 0 && sunUp(u) && !distant && u.p8.w > 0.5) {
         // behind stained glass the sun counts as a coloured lamp; clear glass has no colour and lets it pass
         Hit pane = trace(s, o, u.sunDir.xyz, 256, GLASS);
         if (pane.hit) {
@@ -1151,7 +1151,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     outGeom.write(float4(0, 0, 0, -1), id);
     if (u.p2.x < 0.5) return;
     // glass in front of what the depth buffer holds: a clean mirror over whatever shows through
-    if (u.p2.z > 0.5 && u.p12.y > 0.5) {
+    if (u.p2.z > 0.5 && u.p12.y > 0.5 && u.p8.w > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
         Hit pane = trace(s, u.camOff.xyz, look, far, GLASS);
@@ -1502,6 +1502,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> skyView [[texture(15)]],
                             texture2d<float, access::read> roof [[texture(16)]], texture2d<float, access::sample> skyMap [[texture(17)]],
                             constant Fluids& fluids [[buffer(9)]],
+                            texture2d<float, access::read> specFull [[texture(18)]],  // by MetalFX
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1540,16 +1541,20 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     constexpr int near_[16][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {-1, 0}, {-1, 1}, {2, 0}, {2, 1},
                                   {0, -1}, {1, -1}, {0, 2}, {1, 2}, {-1, -1}, {2, -1}, {-1, 2}, {2, 2}};
     int agree = 0;
+    float3 ray_ = normalize(unproject(u, uv, 0.5));
+    float4 corner[4];  // the first four of near_, needed again for the blend below
+    for (int i = 0; i < 4; i++)
+        corner[i] = geom.read(uint2(clamp(int2(floor(at)) + int2(i & 1, i >> 1), int2(0), int2(half_) - 1)));
     for (int i = 0; i < 16; i++) {
         // the four samples around are this very surface, so there is no water edge to look for further out
         if (i == 4 && agree == 4) break;
         int2 o = int2(near_[i][0], near_[i][1]);
         uint2 q = uint2(clamp(int2(floor(at)) + o, int2(0), int2(half_) - 1));
-        float4 gq = geom.read(q);
+        float4 gq = i < 4 ? corner[i] : geom.read(q);
         if (gq.w >= 0 && abs(gq.w - dist) < 0.01 * dist + 0.03) agree++;
         if (gq.w < 0 || gq.y < 1.5 || length_squared(gq.xyz) > 6) continue;
         float planeY = normalize(unproject(u, (float2(q) + 0.5) / half_, 0.5)).y * gq.w;
-        float t = planeY / normalize(unproject(u, uv, 0.5)).y;
+        float t = planeY / ray_.y;
         if (t > 0 && (dist < 0 || t < dist - 0.05)) {
             dist = t;
             waterPx = true;
@@ -1560,20 +1565,20 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     for (int i = 0; i < 4; i++) {
         int2 o = int2(i & 1, i >> 1);
         uint2 q = uint2(clamp(int2(floor(at)) + o, int2(0), int2(half_) - 1));
-        float4 gq = geom.read(q);
+        float4 gq = corner[i], mq = mat.read(q);
         float w = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y) + 1e-3;
         w *= gq.w < 0 ? 1e-6 : exp(-abs(gq.w - dist) / (0.02 * dist + 0.05)) + 1e-5;
         l += light.read(q) * w;
         r += refl.read(q) * w;
         g += gq * w;
-        m += mat.read(q) * w;
+        m += mq * w;
         ws += w;
         if (w > best) {
             best = w;
             tag = length(gq.xyz);
             nearGeom = gq;
             bestAt = q;
-            nearMat = mat.read(q);
+            nearMat = mq;
         }
     }
     l /= ws;
@@ -1594,7 +1599,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float3 specLight = 0;
     int2 ssize = int2(spec.get_width(), spec.get_height());
     float2 sat = uv * float2(ssize) - 0.5, sf = fract(sat);
-    float sw = 0;
+    float sw = 0, firstTag = 0;
+    int alike = 0;
     for (int i = 0; i < 4; i++) {
         int2 o = int2(i & 1, i >> 1);
         uint2 q = uint2(clamp(int2(floor(sat)) + o, int2(0), ssize - 1));
@@ -1607,8 +1613,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         if (sq.a <= 0) continue;
         specLight += sq.rgb * w;
         sw += w;
+        if (sw == w) firstTag = length(sg.xyz);
+        if (abs(depthAt - dist) < 0.02 * dist + 0.05 && abs(length(sg.xyz) - firstTag) < 0.05) alike++;
     }
     if (sw > 0) specLight /= sw;
+    // MetalFX knows nothing of depth: only use it inside one surface, never across an outline
+    if (u.skyLight.w > 0.5 && alike == 4) specLight = max(finite(specFull.read(id).rgb), 0.0);
     uint2 paneAt = uint2(clamp(uv * float2(ssize), float2(0), float2(ssize) - 1));
     float4 pane = specGeom.read(paneAt);
     bool glass = pane.w >= 0 && length_squared(pane.xyz) > 6.25;
@@ -1632,7 +1642,6 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         float height = 0, foam = 0, ringLight = 1;
         float2 spotAt = 0;  // world position of the wave under this pixel
         float3 wn = float3(0, 1, 0);
-        float3 ray_ = normalize(unproject(u, uv, 0.5));
         bool waves = waterPx && u.p5.w < 0.5 && (u.p8.y > 0 || fluids.info.x > 0) && ray_.y < -0.02;
         if (waves) {
             float fade = saturate(1 - dist / 160);
@@ -1775,7 +1784,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
         c = toDisplay(lit);
         // depth under a water pixel is the floor, since water writes none
-        if ((waterPx || u.p5.w > 0.5) && d > 0 && !isSky(d) && u.sunColor.w > 0.5 && dist < 64 && u.p7.y > 0) {
+        if ((waterPx || u.p5.w > 0.5) && d > 0 && !isSky(d) && u.sunColor.w > 0.5 && dist < 64 && u.p7.y > 0 && r.a > 0) {
             float3 floorAt = unproject(u, uv, d) + u.camOff.xyz;
             float web = caustic(floorAt.xz + u.p6.xy, u.p6.z);
             c += base * u.sunColor.rgb * web * 0.45 * u.p7.y * r.a * saturate(1 - dist / 64);
@@ -1826,7 +1835,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         c *= 1 - far * strength * (1 - cloudy * u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3));
     }
     if (glass) {
-        float nv = saturate(dot(normalize(pane.xyz), -normalize(unproject(u, uv, 0.5))));
+        float nv = saturate(dot(normalize(pane.xyz), -ray_));
         float3 E = min(envBRDF(float3(0.04), 0.02, nv) * u.p2.y, 1.0);
         c = toDisplay(toLinear(c) * (1 - E) + spec.read(paneAt).rgb * E);
     }
