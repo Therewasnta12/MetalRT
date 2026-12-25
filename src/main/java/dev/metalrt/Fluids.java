@@ -202,7 +202,7 @@ final class Fluids {
                 if (v.age(now) / v.life - v.impact.radius() > weakest.age(now) / weakest.life - weakest.impact.radius()) weakest = v;
             EVENTS_ALIVE.remove(weakest);
         }
-        boolean spray = Config.on(kind == WATER ? "waterSplash" : "lavaSplash");
+        boolean spray = Config.on(kind == WATER ? "waterSplash" : "lavaSplash") && (kind == STEAM || Config.get("splashStyle") != 1);
         double count = kind == STEAM ? 24 : i.breakup() * 1100 * Math.pow(i.radius(), 1.5) * (kind == LAVA ? 0.5 : 1);
         if (Config.on("fluidLod")) count *= Math.clamp(1.2 - distance(x, y, z) / RANGE[quality()], 0.1, 1);
         count *= particles() / 3000.0;
@@ -236,7 +236,7 @@ final class Fluids {
         BUFFER.clear();
         put(EVENTS_ALIVE.size(), lavaNear && Config.on("lavaBubbles") ? quality() == 0 ? 1 : 2 : 0,
                 lavaNear && Config.on("lavaHaze") && quality() > 0 ? 1 : 0, Config.pct("lavaDeform"));
-        put(Config.on("waterRipples") ? 1 : 0, 0, 0, 0);
+        put(Config.on("waterRipples") ? 1 : 0, Config.get("splashStyle"), Config.get("waterSplash"), Config.get("lavaSplash"));
         for (Event v : EVENTS_ALIVE) {
             Impact i = v.impact;
             float r = (float) i.radius(), wave = Math.max(0.35f, 1.2f * r);

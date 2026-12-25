@@ -88,7 +88,7 @@ static id<MTL4ArgumentTable> gTable;
 static const int kConstants[] = {0, 1, 2, 4, 8, 16};
 static std::atomic<float> gGpuMs{0};
 static std::vector<float> gFluids;  // struct Fluids in rt.metal
-static id<MTLRenderPipelineState> gDropPipe, gCrownPipe;
+static id<MTLRenderPipelineState> gDropPipe, gCrownPipe, gRingPipe;
 static const NSUInteger kFluidsAt = 3072, kFluidsMax = 32 + 16 * 80;  // in the constants buffer
 static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
 
@@ -129,9 +129,9 @@ static id<MTLLibrary> gLibrary;
 // Needs the picture's pixel format, so it waits for the first frame.
 static NSString *makeSplashPipes(MTLPixelFormat format) {
     NSError *err = nil;
-    for (int crown = 0; crown < 2; crown++) {
+    for (int kind = 0; kind < 3; kind++) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = [gLibrary newFunctionWithName:crown ? @"crownVertex" : @"dropVertex"];
+        d.vertexFunction = [gLibrary newFunctionWithName:@[ @"dropVertex", @"crownVertex", @"ringVertex" ][kind]];
         d.fragmentFunction = [gLibrary newFunctionWithName:@"splashFragment"];
         MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
         c.pixelFormat = format;
@@ -141,7 +141,7 @@ static NSString *makeSplashPipes(MTLPixelFormat format) {
         c.writeMask = MTLColorWriteMaskAll & ~MTLColorWriteMaskAlpha;
         id<MTLRenderPipelineState> p = [gDevice newRenderPipelineStateWithDescriptor:d error:&err];
         if (!p) return err.localizedDescription;
-        (crown ? gCrownPipe : gDropPipe) = p;
+        (kind == 0 ? gDropPipe : kind == 1 ? gCrownPipe : gRingPipe) = p;
     }
     return nil;
 }
@@ -507,7 +507,8 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     for (int i = 0; i < (int)gFluids[0]; i++) {
         const float *e = gFluids.data() + 8 + i * 20;
         float age = e[4], height = e[5], kind = e[6], drops = e[12];
-        bool crown = kind < 1.5f && drops > 0 && height > 0.12f && age < 3;
+        bool ring = gFluids[5] > 0.5f;  // the connected ring needs no drops
+        bool crown = kind < 1.5f && (ring ? gFluids[kind > 0.5f ? 7 : 6] > 0.5f && height > 0.03f : drops > 0 && height > 0.12f) && age < 4;
         // two flights of the highest drop are the longest anything lives; embers and steam take up to 4 s
         if (age > 4) drops = 0;
         if (drops > 0 || crown) draws.push_back({(NSUInteger)i, (NSUInteger)drops, crown});
@@ -526,8 +527,9 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     [r setArgumentTable:gTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
     for (Draw &d : draws)
         if (d.crown) {
-            [r setRenderPipelineState:gCrownPipe];
-            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 8 * 6 instanceCount:1 baseInstance:d.event];
+            bool ring = gFluids[5] > 0.5f;
+            [r setRenderPipelineState:ring ? gRingPipe : gCrownPipe];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(ring ? 96 * 16 : 64 * 8) * 6 instanceCount:1 baseInstance:d.event];
         }
     [r setRenderPipelineState:gDropPipe];
     for (Draw &d : draws)
