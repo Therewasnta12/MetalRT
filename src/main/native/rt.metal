@@ -32,7 +32,7 @@ struct Uniforms {
     float4 skyLight;    // vanilla's light map: what full sky light adds; w 1 = reflections were upscaled by MetalFX
     float4 blockLight;  // the same for full block light
     float4 ambient;
-    float4 p12;         // -, glass reflections, water absorption, reflections are averaged over frames
+    float4 p12;         // share of frames settled light rests, glass reflections, water absorption, reflections are averaged over frames
 };
 
 // Sky, weather and camera effects; mirrors MetalRT.fillCine
@@ -400,11 +400,11 @@ static float4 gather(Bound b, float3 p, float3 n, thread uint& seed) {
 
 // The light arriving at a face a ray found: remembered if known, measured if not. A share of lookups measures
 // anyway, which keeps the memory current when blocks, lamps or the sun change.
-static float4 arrivingAt(Bound b, float3 p, Hit h, float refresh, thread uint& seed) {
+static float4 arrivingAt(Bound b, float3 p, Hit h, bool2 measure, thread uint& seed) {
     int at = findCell(b.cells, cellKey(b.u, p, h), true);
     float count = at >= 0 ? b.cells[at].count : 0;
     float4 known = count >= 4 ? float4(half4(b.cells[at].light)) : float4(0);
-    if (count >= 4 && rnd(seed) > (count < 32 ? 0.5 : refresh)) return known;
+    if (count >= 4 && !(count < 32 ? measure.x : measure.y)) return known;
     float4 fresh = gather(b, p + h.n * 0.01, h.n, seed);
     if (at >= 0 && all(isfinite(fresh))) {
         device Cell& c = b.cells[at];
@@ -416,6 +416,13 @@ static float4 arrivingAt(Bound b, float3 p, Hit h, float refresh, thread uint& s
 
 // more pixels meet the same faces more often: keep the number of measurements a frame about the same
 static float refreshShare(uint pixels) { return clamp(12000.0 / pixels, 0.02, 0.125); }
+
+// Whether to measure faces seen for a short (x) and for a long time (y). Whole 8x8 groups decide as one: the GPU runs them
+// in step, so a single pixel that measures makes all the others wait.
+static bool2 measuring(constant Uniforms& u, uint2 id, float share, uint salt) {
+    uint seed = hash(id.x / 8 + hash(id.y / 8 + hash(uint(u.camOff.w) + salt)));
+    return rnd(seed) < float2(0.5, share);
+}
 
 // Folds this frame's samples into each face's average and frees faces no ray has met for a while.
 kernel void resolveKernel(constant Uniforms& u [[buffer(0)]], device Cell* cells [[buffer(6)]],
@@ -880,10 +887,10 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 samples = max(m.z - m.y * m.y, 0.0) < 0.04 * m.y * m.y + 1e-3 || m.x >= 32 ? 1 : (samples + 1) / 2;
             // whole 8x8 groups rest in turn, see reflectKernel
             rest = cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
-                && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < 0.5;
+                && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < u.p12.x;
         }
     }
-    float refresh = refreshShare(outLight.get_width() * outLight.get_height());
+    bool2 refresh = measuring(u, id, refreshShare(outLight.get_width() * outLight.get_height()), 0);
     float3 gi = 0;
     float ao = 0;
     bool unlit = foliage || distant || rest || (bounces == 0 && u.p0.w <= 0);  // nothing asked for: no rays
@@ -1037,7 +1044,7 @@ static void finished(constant Uniforms& u, texture2d<float, access::sample> last
 
 // linear light arriving at o from direction rd
 static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2d<float, access::read> color,
-                        texture2d<float, access::sample> last, float3 o, float3 rd, float rough, float refresh, thread uint& seed) {
+                        texture2d<float, access::sample> last, float3 o, float3 rd, float rough, bool2 refresh, thread uint& seed) {
     constant Uniforms& u = b.u;
     Hit h = trace(b.s, o, rd, 128, SOLID);
     float3 col, ro = o - u.camOff.xyz;
@@ -1050,7 +1057,7 @@ static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2
             // shaded the way the composite shades what is on screen
             weathered(b.cine, point.xyz, h);
             float3 hp = o + rd * h.t, base = vanilla(u, h);
-            light = arrivingAt(b, hp, h, refresh * 0.25, seed);  // the lighting pass keeps most of these faces current
+            light = arrivingAt(b, hp, h, refresh, seed);
             col = base;
             if (h.emit <= 0) {
                 if (u.p1.y > 0.5 && sunUp(u)) {
@@ -1201,7 +1208,8 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     Scene s = {accel, quads};
     Bound b = {u, s, entities, cells, lamps, cine, skyMap};
     uint seed = hash(id.x + hash(id.y + hash(uint(u.camOff.w))));
-    float refresh = refreshShare(outSpec.get_width() * outSpec.get_height());
+    // the lighting pass keeps most of these faces current
+    bool2 refresh = measuring(u, id, 0.25 * refreshShare(outSpec.get_width() * outSpec.get_height()), 1 << 16);
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
     float2 uv = (float2(id) + 0.5) / float2(outSpec.get_width(), outSpec.get_height());
     int2 c = int2(uv * dsize);
@@ -1562,7 +1570,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::write> out [[texture(6)]],
                             depth2d<float, access::read> depthTex [[texture(7)]],
                             texture2d<float, access::sample> field [[texture(8)]],
-                            texture2d<float, access::read> spec [[texture(9)]],
+                            texture2d<float, access::sample> spec [[texture(9)]],
                             texture2d<float, access::read> specGeom [[texture(10)]],
                             constant Cine& k [[buffer(8)]],
                             texture2d<float, access::sample> fog [[texture(11)]],
@@ -1686,7 +1694,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
     float sw = 0, firstTag = 0;
     int alike = 0;
     bool mirrors = u.p2.x > 0.5;  // if not, nothing was written to these buffers
-    for (int i = 0; mirrors && i < 4; i++) {
+    float4 seen = mirrors ? spec.gather(sm, uv, int2(0), component::w) : float4(0);  // most pixels reflect nothing
+    for (int i = 0; any(seen > 0) && i < 4; i++) {
         int2 o = int2(i & 1, i >> 1);
         uint2 q = uint2(clamp(int2(floor(sat)) + o, int2(0), ssize - 1));
         float4 sg = specGeom.read(q);
