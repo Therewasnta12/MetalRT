@@ -36,6 +36,11 @@ final class SettingsScreen extends Screen {
         return Config.SETTINGS.stream().filter(s -> s.section().equals(tabs.get(tab)) && !s.key().equals("emergency")).toList();
     }
 
+    /** Tabs share the height there is. */
+    private int tabHeight() {
+        return Math.min(20, (listBottom() - listTop()) / tabs.size());
+    }
+
     private int listTop() {
         return top + 26;
     }
@@ -57,11 +62,11 @@ final class SettingsScreen extends Screen {
         g.text(font, "Ray Tracing", left + 14 + font.width("MetalRT"), top + 8, DIM);
 
         for (int i = 0; i < tabs.size(); i++) {
-            int y = listTop() + i * 20;
-            boolean hover = in(mouseX, mouseY, left + 6, y, left + SIDE, y + 18);
-            if (i == tab || hover) g.fill(left + 6, y, left + SIDE, y + 18, i == tab ? 0xFF25304A : 0xFF1C202B);
-            if (i == tab) g.fill(left + 6, y, left + 8, y + 18, ACCENT);
-            g.text(font, font.plainSubstrByWidth(tabs.get(i), SIDE - 16), left + 12, y + 5, i == tab ? TEXT : DIM);
+            int y = listTop() + i * tabHeight(), h = tabHeight() - 2;
+            boolean hover = in(mouseX, mouseY, left + 6, y, left + SIDE, y + h);
+            if (i == tab || hover) g.fill(left + 6, y, left + SIDE, y + h, i == tab ? 0xFF25304A : 0xFF1C202B);
+            if (i == tab) g.fill(left + 6, y, left + 8, y + h, ACCENT);
+            g.text(font, font.plainSubstrByWidth(tabs.get(i), SIDE - 16), left + 12, y + (h - 8) / 2, i == tab ? TEXT : DIM);
         }
 
         boolean em = MetalRT.emergency();
@@ -116,7 +121,7 @@ final class SettingsScreen extends Screen {
             return true;
         }
         for (int i = 0; i < tabs.size(); i++) {
-            if (in(mx, my, left + 6, listTop() + i * 20, left + SIDE, listTop() + i * 20 + 18)) {
+            if (in(mx, my, left + 6, listTop() + i * tabHeight(), left + SIDE, listTop() + (i + 1) * tabHeight() - 2)) {
                 tab = i;
                 scroll = 0;
                 return true;

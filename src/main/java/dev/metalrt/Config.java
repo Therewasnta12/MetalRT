@@ -105,6 +105,32 @@ final class Config {
         slider("godrays", "Light shafts", 0, 200, 60, "%", "Sun rays around skylines; visible when facing the sun.");
         slider("sss", "Leaf translucency", 0, 200, 100, "%", "Sunlight shining through leaves.");
 
+        section = "Fluid physics";
+        toggle("fluids", "Fluid effects", true, "Everything in this and the next two tabs.");
+        choice("fluidQuality", "Simulation quality", 2, "Droplets, simultaneous impacts and range. Custom uses the particle slider.",
+                "Low", "Medium", "High", "Ultra", "Custom");
+        slider("fluidParticles", "Maximum particles", 128, 8192, 3000, "", "Used by Custom quality only.");
+        toggle("fluidLod", "Distance-based quality", true, "Fewer droplets for splashes further away.");
+        slider("fluidMass", "Object mass", 25, 400, 100, "%", "Masses are estimates from type, size and material.");
+
+        section = "Water impacts";
+        toggle("waterImpact", "Water impact effects", true, "Things falling in disturb the water by mass and speed.");
+        toggle("waterSplash", "Splash particles", true, "Replaces vanilla's splash particles.");
+        toggle("waterRipples", "Dynamic ripples", true, "Rings that cross each other and bend reflections.");
+        slider("splashPower", "Splash intensity", 0, 300, 100, "%", "Scales the impact energy that reaches the water.");
+        slider("splashMax", "Maximum splash height", 1, 12, 4, " blocks", "For lava too. Approached smoothly, never passed.");
+        slider("rippleTime", "Ripple duration", 1, 15, 6, " s", "");
+        slider("rippleSpeed", "Ripple speed", 25, 300, 100, "%", "100% follows from wavelength and gravity.");
+
+        section = "Lava";
+        toggle("lavaImpact", "Lava impact effects", true, "Slow, heavy deformation, and steam where water meets lava.");
+        toggle("lavaSplash", "Molten particles", true, "Glowing drops that cool as they fly, embers and steam.");
+        toggle("lavaBubbles", "Lava bubbles", true, "");
+        toggle("lavaHaze", "Heat distortion", true, "Shimmering air above lava. Not at Low quality.");
+        toggle("lavaLight", "Molten lighting", true, "Splashes light their surroundings. Needs Colored dynamic lights.");
+        slider("lavaPower", "Lava splash intensity", 0, 300, 100, "%", "Scales the impact energy that reaches the lava.");
+        slider("lavaDeform", "Lava deformation", 0, 300, 100, "%", "How deep impacts and bubbles shape the surface.");
+
         section = "Bloom";
         toggle("bloom", "Bloom", true, "");
         slider("emissiveBloom", "Glowing block bloom", 0, 300, 100, "%", "Torches, lava and lamps glow.");

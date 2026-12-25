@@ -369,6 +369,121 @@ static float waveHeight(float2 p, float t, float dist, int layers, thread float&
     return h + 0.3 * crash;
 }
 
+// One thing that hit a fluid. Everything it causes is a function of its age, so nothing is simulated or stored.
+struct FluidEvent {
+    float4 pos;   // surface point in mesh space, cavity radius
+    float4 a;     // age, splash height, kind (0 water, 1 lava, 2 steam), seed
+    float4 b;     // horizontal direction, slant, sky light
+    float4 c;     // droplets, droplet radius, ring height, lifetime
+    float4 d;     // ring speed, ring length, breakup, block light
+};
+// Mirrors Fluids.send
+struct Fluids {
+    float4 info;  // events, bubble sizes, heat haze, lava deformation
+    float4 more;  // ripples
+    FluidEvent ev[16];
+};
+
+// Rings of every water impact at a point of the surface, added up: x height, yz slope, w froth.
+static float4 ripples(constant Fluids& f, float3 p) {
+    float4 sum = 0;
+    for (int i = 0; i < int(f.info.x); i++) {
+        constant FluidEvent& e = f.ev[i];
+        if (e.a.z == 1 || abs(p.y - e.pos.y) > 0.7) continue;
+        float2 d = p.xz - e.pos.xz;
+        float t = e.a.x, R = e.pos.w, len = e.d.y;
+        d -= e.b.xy * dot(d, e.b.xy) * e.b.z * 0.45;  // a skimming hit leaves an oval
+        float r = length(d), front = R + e.d.x * t;
+        float fade = saturate(1 - t / e.c.w);
+        // most impacts are too far off or too old to show at this pixel
+        bool ring = f.more.x > 0.5 && e.c.z * fade * fade > 0.002 && r < front + len && r > front - 8 * len;
+        bool bowlHere = r < 4 * R + 0.1 && t < 6;
+        if (!ring && !bowlHere) continue;
+        float2 out = d / max(r, 1e-3);
+        if (ring) {
+            float env = smoothstep(front + len, front - 0.5 * len, r) * exp(-max(front - r, 0.0) / (2.5 * len));
+            float amp = e.c.z * fade * fade * env / sqrt(1 + r / max(R, 0.1)) * smoothstep(0.0, 0.2, t);
+            float k = 2 * M_PI_F / len, phase = k * (r - front);
+            sum.x += amp * cos(phase);
+            sum.yz -= out * amp * k * sin(phase);
+        }
+        if (!bowlHere) continue;
+        // the cavity falls shut, overshoots and rings out
+        float w = sqrt(9.81 / max(R, 0.15)), q = R * R + 1e-3;
+        float bowl = -0.3 * min(R, 1.2) * exp(-r * r / q) * cos(w * t) * exp(-t * w * 0.45);
+        sum.x += bowl;
+        sum.yz -= out * bowl * 2 * r / q;
+        sum.w += e.d.z * exp(-r * r / (q * (1.8 + 1.5 * t))) * exp(-t / (0.3 + 0.6 * R)) * saturate(R * 2);
+    }
+    return sum;
+}
+
+static float hash1(float2 c, float k) { return fract(sin(dot(c, float2(12.9898, 78.233)) + k * 37.719) * 43758.547); }
+
+// Lava at a point of its surface: x height, yz slope, w how much fresh melt shows. Thick: it sags, bulges and creeps back.
+static float4 lavaShape(constant Fluids& f, float3 p, float2 world, float time, float dist) {
+    float4 sum = 0;
+    for (int i = 0; i < int(f.info.x); i++) {
+        constant FluidEvent& e = f.ev[i];
+        if (e.a.z == 0 || abs(p.y - e.pos.y) > 0.8) continue;
+        float2 d = p.xz - e.pos.xz;
+        d -= e.b.xy * dot(d, e.b.xy) * e.b.z * 0.45;
+        float t = e.a.x, R = e.pos.w, r = length(d);
+        if (r > 4 * R + 2) continue;
+        float2 out = d / max(r, 1e-3);
+        float hold = (1 - exp(-t / 0.18)) * exp(-t / 2.2) * saturate((e.c.w - t) * 0.5);
+        if (e.a.z == 2) {  // quenched by water: a dark skin that heals
+            sum.w -= 1.5 * exp(-r * r / 0.8) * exp(-t / 1.5);
+            continue;
+        }
+        float q = R * R * 0.8 + 1e-3, dip = -0.55 * R * hold * exp(-r * r / q);
+        float at = 1.35 * R + 0.35 * t, wide = 0.45 * R + 0.12 * t + 0.02, x = (r - at) / wide;
+        float rim = 0.3 * R * hold * exp(-x * x);  // one heavy wave, creeping outwards
+        sum.x += dip + rim;
+        sum.yz += out * (-dip * 2 * r / q - rim * 2 * x / wide);
+        sum.w += 1.3 * hold * exp(-r * r / (3 * q)) * saturate(R * 3) + rim * 0.8;
+    }
+    for (int s = 0; s < int(f.info.y) && dist < 48; s++) {
+        float size = s ? 0.7 : 1.9;
+        float2 g = world / size, c0 = floor(g - 0.5);  // no bubble reaches past the nearest four cells
+        for (int k = 0; k < 4; k++) {
+            float2 c = c0 + float2(k & 1, k >> 1);
+            float period = mix(3.0, 11.0, hash1(c, 1)), clock = time / period + hash1(c, 2), turn = floor(clock);
+            float2 id = c + fmod(turn, 61.0) * 7.0;  // another place and size each time
+            if (hash1(id, 3) > (s ? 0.55 : 0.4)) continue;  // quiet patches
+            float R = size * mix(0.1, 0.27, hash1(id, 4));
+            float2 d = world - (c + 0.3 + 0.4 * float2(hash1(id, 5), hash1(id, 6))) * size;
+            float r = length(d), age = fract(clock) * period, grow = mix(0.8, 1.8, hash1(id, 7));
+            if (r > 1.8 * R || age > grow + 1.4) continue;
+            float2 out = d / max(r, 1e-3);
+            if (age < grow) {  // a dome swells, faster and faster
+                float up = age / grow, now = R * (0.35 + 0.65 * up), in = saturate(1 - r * r / (now * now));
+                sum.x += now * 0.7 * up * sqrt(in);
+                if (in > 0) sum.yz -= out * r / now * 0.8 * up / sqrt(in + 0.12);
+                sum.w += in > 0 ? 0.45 * up * up * (1 - in) : 0.0;  // thin and bright at its foot
+            } else {  // and tears: a glowing hole that closes slowly
+                float after = age - grow, close = exp(-after / 0.4), x = (r - R * (1 + 0.6 * after)) / (0.3 * R);
+                float lip = 0.25 * R * close * exp(-x * x);
+                sum.x += lip;
+                sum.yz -= out * lip * 2 * x / (0.3 * R);
+                sum.w += 1.6 * close * smoothstep(1.1 * R, 0.4 * R, r);
+            }
+        }
+    }
+    sum.xyz *= f.info.w;
+    return sum;
+}
+
+// glow of melt from cold crust (0) to fresh (1), display-ready
+static float3 molten(float heat) {
+    heat = saturate(heat);
+    return mix(mix(float3(0.10, 0.025, 0.02), float3(0.85, 0.16, 0.02), smoothstep(0.0, 0.45, heat)),
+               float3(1.0, 0.80, 0.32), smoothstep(0.4, 1.0, heat));
+}
+
+static bool lavaColor(float3 albedo) { return all(abs(albedo - float3(1, 0.345, 0.031)) < 0.02); }  // from Materials
+static bool isLava(float4 geom, float4 mat) { return geom.w >= 0 && length_squared(geom.xyz) > 12 && lavaColor(mat.rgb); }
+
 constant float CELL = 0.375;  // blocks per water simulation cell; 512 cells
 
 // simulated surface: x height, y how hard waves pile up (foam). rel is horizontal, from the camera.
@@ -541,7 +656,7 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // water and ice don't write depth, so this ray also finds a surface in front of what the depth buffer saw
     bool seeWater = u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5;
     Hit surf = trace(s, u.camOff.xyz, v, dist + slack, seeWater ? SOLID | WATER : SOLID);
-    if (surf.hit && (surf.water || surf.ice) && surf.t < dist - 0.05) {
+    if (surf.hit && (surf.water || surf.ice || (surf.emit > 0 && lavaColor(surf.albedo))) && surf.t < dist - 0.05) {
         dist = surf.t;
         p = u.camOff.xyz + v * dist;
         n = dot(surf.n, v) > 0 ? -surf.n : surf.n;
@@ -865,6 +980,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
                           texture2d<float, access::read> oldGeom [[texture(9)]],
                           primitive_acceleration_structure entities [[buffer(4)]],
                           device Cell* cells [[buffer(6)]], const device Lamp* lamps [[buffer(7)]],
+                          constant Fluids& fluids [[buffer(8)]],
                           uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
     Bound b = {u, s, entities, cells, lamps};
@@ -906,6 +1022,10 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     float3 n = at.n, v = at.v;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
     if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 80));
+    if (water && n.y > 0.7) {
+        float2 slope = ripples(fluids, at.p).yz * saturate(1 - at.dist / 64);
+        n = normalize(n - float3(slope.x, 0, slope.y));
+    }
     outGeom.write(float4(n * (1 + at.rough), at.dist), id);
     // a surface that returns 3% of its surroundings gets an eighth of the rays of one that mirrors them
     float3 E = envBRDF(float3(water ? 0.02 : at.metal), at.rough, saturate(dot(n, -v)));
@@ -1214,6 +1334,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> field [[texture(8)]],
                             texture2d<float, access::read> spec [[texture(9)]],
                             texture2d<float, access::read> specGeom [[texture(10)]],
+                            constant Fluids& fluids [[buffer(8)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1222,6 +1343,25 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float d = depthTex.read(id);
     float dist = isSky(d) ? -1 : length(unproject(u, uv, d));
     float2 half_ = float2(light.get_width(), light.get_height());
+    if (fluids.info.z > 0 && u.p5.w < 0.5) {  // hot air: is there lava a little below this pixel, and nearer than what it shows?
+        float hot = 0;
+        for (int i = 0; i < 5; i++) {
+            float2 q = uv - float2(0, 0.012 + 0.024 * i);  // rows run upwards
+            if (q.y < 0) break;
+            uint2 h = uint2(q * half_);
+            float4 hg = geom.read(h);
+            if (isLava(hg, mat.read(h)) && (dist < 0 || hg.w < dist + 1) && hg.w < 48)
+                hot = max(hot, (1 - i / 5.0) * (1 - hg.w / 48) * saturate(hg.w / 3));
+        }
+        if (hot > 0) {
+            float2 a = uv * float2(out.get_width(), out.get_height()) / out.get_height() * 512;
+            float2 wob = float2(vnoise(a, int2(37, 23), float2(0, -u.p6.z * 2.1)), vnoise(a, int2(53, 31), float2(3, -u.p6.z * 2.9))) - 0.5;
+            float2 size = float2(out.get_width(), out.get_height());
+            uint2 moved = uint2(clamp(float2(id) + wob * float2(1, 0.6) * hot * size.y * 0.007, float2(0), size - 1));
+            float md = depthTex.read(moved);
+            if (isSky(md) || (dist >= 0 && length(unproject(u, uv, md)) > dist - 0.3)) src = scene.read(moved);
+        }
+    }
     float2 at = uv * half_ - 0.5, f = fract(at);
     float4 l = 0, r = 0, g = 0, m = 0;
     float ws = 0;
@@ -1229,7 +1369,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float best = 0, tag = 1;
     float4 nearGeom = float4(0, 1, 0, 0), nearMat = float4(0, 0, 0, 1);
     // water writes no depth: if a neighbouring sample is water, shade this pixel at the water plane instead
-    uint2 waterAt = 0;
+    uint2 waterAt = 0, bestAt = 0;
     constexpr int near_[16][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {-1, 0}, {-1, 1}, {2, 0}, {2, 1},
                                   {0, -1}, {1, -1}, {0, 2}, {1, 2}, {-1, -1}, {2, -1}, {-1, 2}, {2, 2}};
     int agree = 0;
@@ -1265,6 +1405,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             best = w;
             tag = length(gq.xyz);
             nearGeom = gq;
+            bestAt = q;
             nearMat = mat.read(q);
         }
     }
@@ -1312,11 +1453,11 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         if (u.p5.w > 0.5) near *= 1 - smoothstep(8.0, 40.0, dist);
         // the raster image already has vanilla lighting: modulate it instead of relighting
         // Real wave height: march the view ray into the heightfield that sits around the flat water plane
-        float height = 0, foam = 0;
+        float height = 0, foam = 0, ringLight = 1;
         float2 spotAt = 0;  // world position of the wave under this pixel
         float3 wn = float3(0, 1, 0);
         float3 ray_ = normalize(unproject(u, uv, 0.5));
-        bool waves = waterPx && u.p5.w < 0.5 && u.p8.y > 0 && ray_.y < -0.02;
+        bool waves = waterPx && u.p5.w < 0.5 && (u.p8.y > 0 || fluids.info.x > 0) && ray_.y < -0.02;
         if (waves) {
             float fade = saturate(1 - dist / 160);
             float amp = u.p8.y * saturate(1 - dist / 96), planeY = ray_.y * dist, crash = 0;
@@ -1345,6 +1486,17 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                 float lace = vnoise(at_, int2(787, 733), float2(u.p6.z * 0.7, -u.p6.z * 0.5)) * 0.6
                            + vnoise(at_.yx, int2(1801, 1693), float2(-u.p6.z, u.p6.z * 0.8)) * 0.4;
                 foam = saturate(crash * smoothstep(0.45, 0.8, lace)) * 0.4 * (1 - dist / 64);
+            }
+            if (fluids.info.x > 0) {
+                float3 spot = u.camOff.xyz + ray_ * t;
+                spot.y = u.camOff.y + planeY;
+                float4 rip = ripples(fluids, spot) * saturate(1 - dist / 80);
+                height += rip.x;
+                wn = normalize(wn - float3(rip.y, 0, rip.z) * 1.0);
+                float lace = vnoise(at_, int2(3203, 2999), float2(u.p6.z * 0.6, -u.p6.z * 0.4)) * 0.45
+                           + vnoise(at_.yx, int2(7001, 6203), float2(-u.p6.z, u.p6.z * 0.8)) * 0.55;
+                ringLight = clamp(1 - dot(rip.yz, u.sunDir.xz) * 1.1 + rip.x * 1.2, 0.55, 1.7);
+                foam = max(foam, saturate(rip.w * 1.4 * smoothstep(0.3, 0.75, lace + 0.25 * rip.w)) * 0.75);
             }
             float2 size = float2(out.get_width(), out.get_height());
             // bend what is seen below and above the surface by its slope
@@ -1386,6 +1538,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 96), 0.75, 1.3);
             c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 96));  // troughs
             c += float3(0.02, 0.12, 0.13) * saturate(height * 3.5) * light_;
+            c *= mix(1.0, ringLight, 0.35 + 0.65 * light_);  // rings show by their lit and shaded flanks
         }
         bool isWater = waterPx || (tag > 1.5 && tag < 2.5);
         bool isMetal = tag > 2.5 && tag < 3.5;
@@ -1441,6 +1594,25 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                 bool moon = u.sunDir.w > 0.5;  // moonlight is far dimmer than sunlight, but its glint must still read
                 float3 tint = moon ? float3(0.7, 0.8, 1) * 0.8 : u.sunColor.rgb / peak;
                 c += tint * spot * r.a * saturate(peak * 8) * min(u.p2.y, 1.0);
+            }
+        }
+        if ((fluids.info.y > 0 || fluids.info.x > 0) && nearGeom.y > 3.5 && isLava(nearGeom, nearMat) && ray_.y < -0.02) {
+            // lava may not be in the depth buffer: find this pixel's spot on its plane from the traced sample
+            float far = normalize(unproject(u, (float2(bestAt) + 0.5) / half_, 0.5)).y * nearGeom.w / ray_.y;
+            float3 p = u.camOff.xyz + ray_ * far;
+            float4 shape = far < 64 ? lavaShape(fluids, p, p.xz + u.p6.xy, u.p6.z, far) * saturate(2 - far / 32) : float4(0);
+            if (any(shape != 0)) {
+                // slide the texture down the slope, so the surface seems to rise and sink
+                float3 lift = ray_ * far + float3(shape.y, 0, shape.z) * 0.22 - ray_ * (shape.x / max(-ray_.y, 0.25));
+                float4 clip = u.viewProj * float4(lift, 1);
+                float2 size = float2(out.get_width(), out.get_height());
+                uint2 moved = uint2(clamp((clip.xy / clip.w * 0.5 + 0.5) * size, float2(0), size - 1));
+                uint2 mg = uint2(clamp(float2(moved) / size * half_, float2(0), half_ - 1));
+                if (isLava(geom.read(mg), mat.read(mg))) c = scene.read(moved).rgb;
+                // glowing by itself, it shows its shape by the crust: thick and dark where it faces away
+                float3 ln = normalize(float3(-shape.y, 1, -shape.z));
+                c *= clamp(0.35 + 0.65 * saturate(dot(ln, -ray_)) / max(-ray_.y, 0.2) + 0.5 * dot(ln.xz, float2(0.6, 0.35)), 0.3, 1.5);
+                c = shape.w < 0 ? mix(c, molten(0.12) + luma(c) * 0.12, saturate(-shape.w)) : mix(c, molten(0.55 + 0.45 * shape.w), saturate(shape.w) * 0.8);
             }
         }
         c = mix(base, c, near);
@@ -1682,4 +1854,215 @@ kernel void interpKernel(texture2d<float, access::read> final_ [[texture(0)]],  
     float3 a = mix(mix(px(int2(0, 0)), px(int2(1, 0)), f.x), mix(px(int2(0, 1)), px(int2(1, 1)), f.x), f.y);
     float3 result = curOk && oldOk ? (a + b) * 0.5 : curOk ? a : oldOk ? b : shown.rgb;
     out.write(float4(result, shown.a), id);
+}
+
+
+// ---- Splashes: drawn over the finished picture, after anti-aliasing, so fast drops leave no trails in its history.
+
+struct Splash {
+    float4 at [[position]];
+    float3 rel;            // from the camera
+    float2 uv;             // -1..1 across a drop; around and up on a crown
+    float heat;            // melt temperature, or opacity of steam
+    float3 n;
+    float solid;           // share of the quad the drop itself fills; the rest is its glow
+    uint kind [[flat]];    // 0 water, 1 lava, 2 steam; +4 crown
+    uint ev [[flat]];
+};
+
+static float4 toTarget(constant Uniforms& u, float3 rel) {
+    float4 clip = u.cleanViewProj * float4(rel, 1);
+    return float4(clip.x, -clip.y, 0.5 * clip.w, clip.w);  // the picture is stored bottom row first
+}
+
+static float3 rnd3(uint n) {
+    uint a = hash(n), b = hash(a), c = hash(b);
+    return float3(a >> 8, b >> 8, c >> 8) / 16777216.0;
+}
+
+vertex Splash dropVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+                         uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    uint which = iid >> 16, i = iid & 0xffffu, kind;
+    constant FluidEvent& e = f.ev[which];
+    kind = uint(e.a.z);
+    Splash o = {};
+    o.at = float4(0, 0, 0, -1);  // behind the camera: dropped
+    o.kind = kind;
+    o.ev = which;
+    uint seed = i * 7919u + uint(e.a.w * 1e6);
+    float3 r = rnd3(seed), q = rnd3(seed ^ 0x5bd1e995u);
+    float R = e.pos.w, H = e.a.y, t = e.a.x, g = 9.81, size, angle = r.x * 2 * M_PI_F;
+    float2 ring = float2(cos(angle), sin(angle));
+    float3 pos, vel;
+    float alpha = 1;
+    o.solid = 1;
+    if (kind == 2) {
+        t -= q.z * 1.2;
+        float life = 1.6 + r.y;
+        if (t < 0 || t > life) return o;
+        pos = float3(ring.x * (0.45 * r.z + 0.12 * t), 0.1 + t * (0.75 + 0.5 * q.x) - 0.09 * t * t, ring.y * (0.45 * r.z + 0.12 * t));
+        pos.xz += 0.12 * float2(sin(t * 2.1 + q.y * 6), cos(t * 1.7 + q.x * 6)) * t;
+        vel = float3(0, 1, 0);
+        size = 0.14 + 0.3 * t;
+        alpha = smoothstep(0.0, 0.25, t) * (1 - t / life) * 0.30;
+    } else {
+        bool lava = kind == 1, ember = lava && i % 5 == 4, jet = !lava && i % 6 == 5;
+        float slow = lava ? 0.75 : 1;
+        // thrown from the rim in a crown; later the closing cavity shoots a thin jet up the middle
+        float up = H * (jet ? 0.7 + 0.8 * r.y : 0.12 + 1.1 * r.y * r.y) * slow;
+        t -= jet ? 1.5 * sqrt(max(R, 0.05) / g) + 0.12 * r.z : 0.10 * r.z;
+        if (t < 0) return o;
+        size = e.c.y * mix(0.4, 1.9, pow(q.x, 3.0)) * (lava ? 1.7 : 1);
+        if (ember) {
+            float life = 0.9 + 1.4 * q.z;
+            if (t > life) return o;
+            float rise = sqrt(2 * g * up) * 0.5;
+            pos = float3(ring.x * R * (0.6 + 0.9 * t * r.z), rise * (1 - exp(-1.5 * t)) / 1.5 + 0.25 * t, ring.y * R * (0.6 + 0.9 * t * r.z));
+            pos.xz += 0.08 * float2(sin(t * 5 + q.y * 6), cos(t * 4 + q.x * 6));
+            vel = float3(0, rise * exp(-1.5 * t), 0);
+            size = 0.012;
+            o.heat = 1 - 0.6 * t / life;
+            alpha = saturate(3 - 3 * t / life);
+        } else {
+            float vy = sqrt(2 * g * up), land = 2 * vy / g;
+            float side = jet ? 0.12 * vy * r.z : vy * (0.25 + 0.5 * q.y) + 0.4 * R;
+            float2 from = ring * R * (jet ? 0.1 : 0.75 + 0.3 * r.z);
+            float2 go = ring * side;
+            // a slanted hit throws its spray forwards
+            go = mix(go, go * (0.6 + 0.8 * saturate(dot(ring, e.b.xy))) + e.b.xy * vy * 0.9, e.b.z);
+            float drag = 0.9;
+            float age = t;
+            if (t > land) {  // back on the surface: some knock out one smaller, lower drop
+                if (i % (lava ? 9 : 3) != 0) return o;
+                t -= land;
+                from += go * (1 - exp(-drag * land)) / drag;
+                go *= 0.35;
+                vy *= lava ? 0.22 : 0.38;
+                size *= 0.55;
+                if (t > 2 * vy / g) return o;
+            }
+            float2 xz = from + go * (1 - exp(-drag * t)) / drag;
+            pos = float3(xz.x, vy * t - 0.5 * g * t * t, xz.y);
+            vel = float3(go.x * exp(-drag * t), vy - g * t, go.y * exp(-drag * t));
+            o.heat = lava ? exp(-age * mix(0.9, 0.3, saturate(size / 0.12))) : 0;  // small drops cool first
+        }
+    }
+    float3 rel = e.pos.xyz + pos - u.camOff.xyz;
+    float dist = length(rel);
+    if (dist < 0.35 || dist > 160) return o;
+    float3 look = rel / dist;
+    float speed = length(vel);
+    float3 along = vel - look * dot(vel, look);
+    float seenSpeed = length(along);
+    along = seenSpeed > 0.05 ? along / seenSpeed : normalize(cross(look, float3(0.3, 0.1, 0.9)));
+    float3 across = cross(look, along);
+    // never thinner than about a pixel: fade instead
+    float2 px = float2(u.cleanViewProj[0][1], u.cleanViewProj[1][1]);
+    float least = dist * 0.0009 / max(length(px), 0.2);
+    alpha *= min(size / least, 1.0);
+    size = min(max(size, least), dist * 0.12);  // a drop at the lens must not cover the screen
+    float grow = kind == 1 ? 2.6 : 1;
+    float stretch = kind == 2 ? 1 : 1 + min(seenSpeed * (kind == 1 ? 0.22 : 0.14), kind == 1 ? 2.2 : 1.6);
+    o.uv = float2(vid & 1 ? 1 : -1, vid & 2 ? 1 : -1);
+    o.rel = rel + across * o.uv.x * size * grow + along * o.uv.y * size * (stretch + grow - 1);
+    o.at = toTarget(u, o.rel);
+    o.solid = 1 / grow;
+    o.n = float3(alpha, speed, dist);
+    if (kind == 2) o.heat = q.y;
+    return o;
+}
+
+constant uint CROWN_AROUND = 64, CROWN_UP = 8;  // also in metalrt.mm
+
+// the sheet of fluid thrown up around the cavity
+vertex Splash crownVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+                          uint vid [[vertex_id]], uint which [[instance_id]]) {
+    constant FluidEvent& e = f.ev[which];
+    bool lava = e.a.z == 1;
+    uint cell = vid / 6, corner = vid % 6;
+    uint2 step = uint2(corner == 1 || corner == 2 || corner == 4, corner == 2 || corner == 4 || corner == 5);
+    float s = float(cell / CROWN_AROUND + step.y) / CROWN_UP, turn = float((cell % CROWN_AROUND + step.x) % CROWN_AROUND) / CROWN_AROUND;
+    float R = e.pos.w, H = e.a.y * (lava ? 0.45 : 0.62), t = e.a.x;
+    float T = 2 * sqrt(2 * max(H, 0.01) / 9.81) * (lava ? 1.9 : 1), age = t / T;
+    Splash o = {};
+    o.at = float4(0, 0, 0, -1);
+    o.kind = (lava ? 1 : 0) + 4;
+    o.ev = which;
+    if (age >= 1) return o;
+    float angle = turn * 2 * M_PI_F, sd = e.a.w * 40;
+    float lobes = lava ? 0.75 + 0.25 * sin(angle * 5 + sd) : 0.62 + 0.24 * sin(angle * 9 + sd) + 0.14 * sin(angle * 17 + sd * 3);
+    float2 ring = float2(cos(angle), sin(angle));
+    lobes *= mix(1.0, 0.25 + 1.1 * saturate(0.5 + 0.5 * dot(ring, e.b.xy)), e.b.z);
+    float rise = 4 * age * (1 - age) * H * lobes;
+    float rad = R * (0.75 + (lava ? 0.45 : 0.6) * sqrt(age)) + rise * s * s * (lava ? 0.18 : 0.38);
+    float3 pos = float3(ring.x * rad, rise * s, ring.y * rad);
+    pos.xz += e.b.xy * e.b.z * rise * s * 0.6;
+    o.rel = e.pos.xyz + pos - u.camOff.xyz;
+    o.at = toTarget(u, o.rel);
+    o.uv = float2(turn, s);
+    o.n = normalize(float3(ring.x, -0.35 * s, ring.y));
+    o.heat = lava ? 1 - 0.45 * age - 0.2 * s : age;
+    return o;
+}
+
+fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+                               texture2d<float, access::sample> picture [[texture(0)]],
+                               depth2d<float, access::read> depthTex [[texture(1)]]) {
+    constexpr sampler sm(filter::linear, address::clamp_to_edge);
+    constant FluidEvent& e = f.ev[in.ev];
+    float2 size = float2(picture.get_width(), picture.get_height()), uv = in.at.xy / size;
+    float d = depthTex.read(uint2(in.at.xy)), dist = length(in.rel);
+    float behind = isSky(d) ? 1e5 : length(unproject(u, uv, d));
+    if (behind < dist - 0.02) discard_fragment();
+    if (in.rel.y + u.camOff.y < e.pos.y - 0.03) discard_fragment();
+    float3 look = in.rel / dist;
+    float sunLum = u.sunColor.w > 0.5 ? luma(u.sunColor.rgb) * e.b.w : 0;
+    float3 light = u.skyColor.rgb * 0.55 * e.b.w + u.sunColor.rgb * 0.75 * (u.sunColor.w > 0.5 ? e.b.w : 0) + float3(1, 0.75, 0.5) * 0.6 * e.d.w + 0.03;
+    uint kind = in.kind & 3;
+    float3 n;
+    float alpha = 1, thick = 1;
+    if (in.kind & 4) {
+        n = normalize(in.n);
+        if (dot(n, look) > 0) n = -n;
+        float veins = vnoise(float2(in.uv.x * 512, in.uv.y * 60 - e.a.x * 90), int2(48, 40), 0);
+        n = normalize(n + (veins - 0.5) * float3(0.5, 0.3, 0.5));
+        alpha = kind == 1 ? smoothstep(1.0, 0.85, in.uv.y + 0.25 * veins)
+                          : smoothstep(1.0, 0.55, in.uv.y + 0.45 * veins) * (1 - in.heat * in.heat);
+        thick = veins;
+    } else {
+        float r2 = length_squared(in.uv);
+        if (r2 > 1) discard_fragment();
+        alpha = in.n.x;
+        if (kind == 2) {
+            float soft = (1 - r2) * (1 - r2) * saturate((behind - dist) * 3);
+            return float4(min(light * 1.1 + 0.08, 1.0) * soft * alpha, soft * alpha);
+        }
+        float2 q = in.uv / in.solid;
+        float in2 = dot(q, q);
+        if (kind == 1 && in2 > 1) {  // the glow around a hot drop, added to the picture
+            float glow = (1 - r2) * (1 - r2) * in.heat * in.heat * 0.30 * alpha;
+            return float4(float3(1, 0.38, 0.08) * glow, 0);
+        }
+        float3 x = normalize(cross(look, float3(0, 1, 0) + look.zxy * 0.01)), y = cross(x, look);
+        n = normalize(x * q.x + y * q.y - look * sqrt(saturate(1 - in2)));
+        alpha *= smoothstep(1.0, 0.75, in2);
+        thick = 0.5;
+    }
+    float nv = saturate(dot(n, -look));
+    if (kind == 1) {
+        // a cooling skin cracks open where the melt is thickest
+        float3 c = molten(in.heat * (0.6 + 0.5 * nv) + 0.15 * (thick - 0.5));
+        return float4(c * alpha, alpha);
+    }
+    // water: what is behind, bent, with the sky mirrored at the rim and the sun in the middle
+    float2 bend = float2(dot(n, normalize(cross(look, float3(0, 1, 0)))), n.y) * 0.05 / (0.6 + dist * 0.15);
+    float3 through = picture.sample(sm, uv + bend).rgb * float3(0.93, 0.98, 1.0);
+    float fresnel = 0.04 + 0.96 * pow(1 - nv, 4.0);
+    float3 up = reflect(look, n);
+    float3 mirrored = mix(light * 0.45, light, saturate(up.y * 0.5 + 0.5));
+    float spark = sunLum > 0 ? pow(saturate(dot(up, u.sunDir.xyz)), 90.0) * 1.5 * saturate(sunLum * 4) : 0;
+    float through_ = pow(saturate(dot(look, u.sunDir.xyz)), 6.0) * sunLum * 0.5;  // lit from behind, spray flares up
+    float froth = in.kind & 4 ? 0.22 + 0.5 * smoothstep(0.45, 0.85, thick) : 0.38;
+    float3 c = mix(mix(through, min(light * 1.05, 1.0), froth), mirrored, fresnel * 0.7) + spark + through_;
+    return float4(min(c, 1.0) * alpha, alpha);
 }

@@ -85,6 +85,9 @@ static uint64_t gFrameValue = 0;
 static id<MTL4ArgumentTable> gTable;
 static const int kConstants[] = {0, 1, 2, 4, 8, 16};
 static std::atomic<float> gGpuMs{0};
+static std::vector<float> gFluids;  // struct Fluids in rt.metal
+static id<MTLRenderPipelineState> gDropPipe, gCrownPipe;
+static const NSUInteger kFluidsAt = 2048, kFluidsMax = 32 + 16 * 80;  // in the constants buffer
 static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
 
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
@@ -106,6 +109,28 @@ static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) 
     return [gDevice newTextureWithDescriptor:d];
 }
 
+static id<MTLLibrary> gLibrary;
+
+// Needs the picture's pixel format, so it waits for the first frame.
+static NSString *makeSplashPipes(MTLPixelFormat format) {
+    NSError *err = nil;
+    for (int crown = 0; crown < 2; crown++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [gLibrary newFunctionWithName:crown ? @"crownVertex" : @"dropVertex"];
+        d.fragmentFunction = [gLibrary newFunctionWithName:@"splashFragment"];
+        MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+        c.pixelFormat = format;
+        c.blendingEnabled = YES;  // premultiplied: alpha 0 adds light
+        c.sourceRGBBlendFactor = MTLBlendFactorOne;
+        c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        c.writeMask = MTLColorWriteMaskAll & ~MTLColorWriteMaskAlpha;
+        id<MTLRenderPipelineState> p = [gDevice newRenderPipelineStateWithDescriptor:d error:&err];
+        if (!p) return err.localizedDescription;
+        (crown ? gCrownPipe : gDropPipe) = p;
+    }
+    return nil;
+}
+
 static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (![device supportsRaytracing]) return @"this GPU does not support Metal ray tracing";
     NSError *err = nil;
@@ -115,7 +140,9 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (!library) return err.localizedDescription;
     gPipes = [NSMutableDictionary new];
     for (NSString *name in library.functionNames) {
-        id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&err];
+        id<MTLFunction> fn = [library newFunctionWithName:name];
+        if (fn.functionType != MTLFunctionTypeKernel) continue;  // splashes are drawn, see makeSplashPipes
+        id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:fn error:&err];
         if (!p) return err.localizedDescription;
         gPipes[name] = p;
     }
@@ -125,20 +152,21 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
         if (!lib) return err.localizedDescription;
         gPipesA = [NSMutableDictionary new];
         for (NSString *name in lib.functionNames)
-            gPipesA[name] = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+            if ([lib newFunctionWithName:name].functionType == MTLFunctionTypeKernel) gPipesA[name] = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
     }
+    gLibrary = library;
     gQueue = [device newCommandQueue];
     gEvent = [device newSharedEvent];
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
-    table.maxBufferBindCount = 8;
+    table.maxBufferBindCount = 9;
     table.maxTextureBindCount = 12;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
         f.allocator = [device newCommandAllocator];
         f.cb = [device newCommandBuffer];
-        f.constants = [device newBufferWithLength:1024 + 16 * 6 options:MTLResourceStorageModeShared];
+        f.constants = [device newBufferWithLength:kFluidsAt + kFluidsMax options:MTLResourceStorageModeShared];
         f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
         for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
@@ -346,7 +374,10 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
         for (int i = 0; i < 2; i++) {
             gMotion[i] = makeTexture(MTLPixelFormatRGBA32Float, w, h);
             gTaa[i] = makeTexture(MTLPixelFormatRGBA16Float, w, h);
-            gWorld[i] = makeTexture(color.pixelFormat, w, h);
+            MTLTextureDescriptor *world = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat width:w height:h mipmapped:NO];
+            world.storageMode = MTLStorageModePrivate;
+            world.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;  // splashes
+            gWorld[i] = [gDevice newTextureWithDescriptor:world];
         }
         gFinal = makeTexture(color.pixelFormat, w, h);
         gInterp = makeTexture(color.pixelFormat, w, h);
@@ -409,6 +440,48 @@ static void copy(id<MTL4ComputeCommandEncoder> enc, NSArray<id<MTLTexture>> *fro
     barrier(enc);
 }
 
+// Drops and crowns of the impacts still in the air, over the finished picture. Without any, nothing is encoded.
+static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> enc, Frame &f, id<MTLTexture> target) {
+    struct Draw { NSUInteger event, drops; bool crown; };
+    std::vector<Draw> draws;
+    for (int i = 0; i < (int)gFluids[0]; i++) {
+        const float *e = gFluids.data() + 8 + i * 20;
+        float age = e[4], height = e[5], kind = e[6], drops = e[12];
+        bool crown = kind < 1.5f && drops > 0 && height > 0.12f && age < 3;
+        // two flights of the highest drop are the longest anything lives; embers and steam take up to 4 s
+        if (age > 4) drops = 0;
+        if (drops > 0 || crown) draws.push_back({(NSUInteger)i, (NSUInteger)drops, crown});
+    }
+    if (draws.empty()) return enc;
+    [enc endEncoding];
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> r = [f.cb renderCommandEncoderWithDescriptor:pass];
+    [r barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageVertex | MTLStageFragment
+             visibilityOptions:MTL4VisibilityOptionDevice];
+    [gTable setTexture:gOut.gpuResourceID atIndex:0];
+    [gTable setTexture:gDepth.gpuResourceID atIndex:1];
+    [r setArgumentTable:gTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    for (Draw &d : draws)
+        if (d.crown) {
+            [r setRenderPipelineState:gCrownPipe];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 8 * 6 instanceCount:1 baseInstance:d.event];
+        }
+    [r setRenderPipelineState:gDropPipe];
+    for (Draw &d : draws)
+        if (d.drops)
+            [r drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:d.drops
+                 baseInstance:d.event << 16];
+    [r endEncoding];
+    enc = [f.cb computeCommandEncoder];
+    [enc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageDispatch | MTLStageBlit
+               visibilityOptions:MTL4VisibilityOptionDevice];
+    stamp(enc, f, "splashes");
+    return enc;
+}
+
 #define JNI(name) Java_dev_metalrt_Native_##name
 
 extern "C" JNIEXPORT void JNICALL JNI(setScene)(JNIEnv *env, jclass, jobject verts, jobject quads, jint quadCount,
@@ -430,6 +503,11 @@ extern "C" JNIEXPORT void JNICALL JNI(setScene)(JNIEnv *env, jclass, jobject ver
 extern "C" JNIEXPORT void JNICALL JNI(setLights)(JNIEnv *env, jclass, jobject lights, jint count) {
     float *v = (float *)env->GetDirectBufferAddress(lights);
     gLights.assign(v, v + (size_t)count * 8);
+}
+
+extern "C" JNIEXPORT void JNICALL JNI(setFluids)(JNIEnv *env, jclass, jobject data, jint bytes) {
+    float *v = (float *)env->GetDirectBufferAddress(data);
+    gFluids.assign(v, v + MIN((size_t)bytes, (size_t)kFluidsMax) / 4);
 }
 
 extern "C" JNIEXPORT void JNICALL JNI(setEntities)(JNIEnv *env, jclass, jobject verts, jobject before, jint quadCount) {
@@ -538,6 +616,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI(release)(JNIEnv *, jclass) {
         gEntityVerts = {};
         gEntityPrev = {};
         gLights = {};
+        gFluids = {};
         gPending = false;
         gColor = gDepth = gOut = gShadow = gMat = gField = gFinal = gInterp = nil;
         for (int i = 0; i < 2; i++) gWave[i] = gCount[i] = gMotion[i] = gWorld[i] = gTaa[i] = gBloom[i] = gGeom[i] = gSpecGeom[i] = nil;
@@ -660,6 +739,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         if (gProfile) collect(f);
         [f.allocator reset];
         memcpy(f.constants.contents, u, sizeof(u));
+        gFluids.resize(kFluidsMax / 4);
+        memcpy((char *)f.constants.contents + kFluidsAt, gFluids.data(), kFluidsMax);
+        if (!gDropPipe)
+            if (NSString *error = makeSplashPipes(color.pixelFormat)) return fail(error);
         gWidth = color.width;
         gHeight = color.height;
 
@@ -693,6 +776,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [gTable setAddress:before.gpuAddress atIndex:5];
         [gTable setAddress:gCells.gpuAddress atIndex:6];
         [gTable setAddress:lights.gpuAddress atIndex:7];
+        [gTable setAddress:f.constants.gpuAddress + kFluidsAt atIndex:8];
 
         stamp(enc, f, "start");
         copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
@@ -739,6 +823,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             copy(enc, @[ gOut ], @[ gWorld[cur] ]);
             stamp(enc, f, "copy.aa");
         }
+        enc = drawSplashes(enc, f, gWorld[cur]);
         if (motion && debugInterp && usable) {  // debug view: show the in-between frame instead
             run(enc, f, @"interpKernel", gOut, @[ gWorld[cur], gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ]);
             copy(enc, @[ gInterp ], @[ color ]);
