@@ -313,7 +313,7 @@ static float shadowFromMap(constant Uniforms& u, texture2d<float, access::read> 
     float dist = 256 - dot(rel, u.sunDir.xyz);
     float size = map.get_width(), lit = 0;
     // grazing surfaces need more bias, or they shadow themselves
-    float bias = 0.05 + (2 * u.p6.w / size) * (1 + u.p1.z * 0.5) * 1.5 / max(ndl, 0.2);
+    float bias = 0.05 + (2 * u.p6.w / size) * (1 + min(u.p1.z, 6.0) * 0.5) * 1.5 / max(ndl, 0.2);
     for (int i = -1; i <= 1; i++)
         for (int j = -1; j <= 1; j++) {
             float2 t = uv * size + float2(i, j) * (0.5 + min(u.p1.z, 6.0) * 0.5);
