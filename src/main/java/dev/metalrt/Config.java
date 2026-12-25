@@ -173,6 +173,8 @@ final class Config {
         toggle("fluids", "Fluid effects", true, "Everything in this and the next two tabs.");
         choice("fluidQuality", "Simulation quality", 2, "Droplets, simultaneous impacts and range. Custom uses the particle slider.",
                 "Low", "Medium", "High", "Ultra", "Custom");
+        choice("splashStyle", "Splash style", 0, "Droplets, one connected ring of fluid that rises and falls back, or both.",
+                "Droplets", "Ring", "Both");
         slider("fluidParticles", "Maximum particles", 128, 8192, 3000, "", "Used by Custom quality only.");
         toggle("fluidLod", "Distance-based quality", true, "Fewer droplets for splashes further away.");
         slider("fluidMass", "Object mass", 25, 400, 100, "%", "Masses are estimates from type, size and material.");
