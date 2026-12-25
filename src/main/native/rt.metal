@@ -587,7 +587,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     if (u.p2.z > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
-        Hit pane = trace(s, u.camOff.xyz, look, far, true, true);
+        Hit pane = trace(s, u.camOff.xyz, look, far, false, true);  // water in front wins
         if (pane.hit && pane.glass) {
             float3 gn = dot(pane.n, look) > 0 ? -pane.n : pane.n;
             float3 gp = u.camOff.xyz + look * pane.t + gn * 0.01;
@@ -1033,10 +1033,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(0.04);
         float3 E = envBRDF(f0, rough, nv);
         // the setting scales what is reflected, never past returning all the light, and keeps the hue
-        float strength = min(u.p2.y * reflFade(rough), 1 / max(max3(E.x, E.y, E.z), 1e-4));
+        // below 100% a metal's strength is its mix weight alone, or it would be dimmed twice
+        float wanted = (isMetal ? max(u.p2.y, 1.0) : u.p2.y) * reflFade(rough);
+        float strength = min(wanted, 1 / max(max3(E.x, E.y, E.z), 1e-4));
         E *= glass ? 0 : strength;
         float3 lit = toLinear(c);
-        if (isMetal) lit = mix(lit, specLight * E, 0.92 * saturate(u.p2.y));
+        if (isMetal) lit = mix(lit, specLight * E, glass ? 0.0 : 0.92 * saturate(u.p2.y));
         else lit = lit * (1 - E) + specLight * E;
         // the sun's highlight: normalised GGX. Water has its own glitter below.
         if (u.p2.z > 0.5 && u.sunColor.w > 0.5 && rough < 0.8 && !(isWater && waves)) {

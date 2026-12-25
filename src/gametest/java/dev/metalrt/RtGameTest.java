@@ -49,6 +49,7 @@ public class RtGameTest implements FabricClientGameTest {
                     "setblock 9 -60 3 minecraft:anvil",
                     "fill 13 -60 4 15 -58 4 minecraft:glass",
                     "fill 13 -60 0 15 -59 0 minecraft:red_wool",
+                    "fill 13 -60 7 15 -59 7 minecraft:iron_block",
                     "fill 8 -61 1 12 -61 5 minecraft:stone",
                     // a closed room with one light, for reflections in the dark
                     "fill 20 -61 0 30 -56 10 minecraft:deepslate hollow",
@@ -68,6 +69,13 @@ public class RtGameTest implements FabricClientGameTest {
             server.runCommand("tp @a 0.6 -57 -4 4 24");
             context.waitTicks(2);
             context.takeScreenshot("materials-just-moved");
+            Config.set("antiAlias", 2);
+            server.runCommand("tp @a 0 -57 -4 0 24");
+            context.waitTicks(60);
+            server.runCommand("tp @a 0.6 -57 -4 4 24");
+            context.waitTicks(2);
+            context.takeScreenshot("materials-taa-moved");
+            Config.set("antiAlias", 1);
             server.runCommand("tp @a 22 -58 2 -60 20");
             views(context, "dark-room");
             server.runCommand("tp @a 11 -59 1 -40 5");
@@ -96,6 +104,9 @@ public class RtGameTest implements FabricClientGameTest {
         Config.set("reflStrength", 164);
         context.waitTicks(30);
         shot(context, name + "-s164");
+        Config.set("reflStrength", 50);
+        context.waitTicks(30);
+        shot(context, name + "-s50");
         Config.set("reflStrength", 100);
         Config.set("debug", 4);
         shot(context, name + "-refl");
