@@ -1050,7 +1050,7 @@ static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2
             // shaded the way the composite shades what is on screen
             weathered(b.cine, point.xyz, h);
             float3 hp = o + rd * h.t, base = vanilla(u, h);
-            light = arrivingAt(b, hp, h, refresh, seed);
+            light = arrivingAt(b, hp, h, refresh * 0.25, seed);  // the lighting pass keeps most of these faces current
             col = base;
             if (h.emit <= 0) {
                 if (u.p1.y > 0.5 && sunUp(u)) {
@@ -1127,14 +1127,17 @@ static bool sharedSurface(constant Uniforms& u, texture2d<float, access::read> g
 
 struct TileArgs { atomic_uint groups; uint y, z, pad; };
 
-static uint2 tileAt(const device uint* tiles, uint i) { return uint2(tiles[i] & 0xffff, tiles[i] >> 16) * 8; }
+// x, y, and in the top bit whether glass may show there
+static uint2 tileAt(const device uint* tiles, uint i) { return uint2(tiles[i] & 0xffff, tiles[i] >> 16 & 0x7fff) * 8; }
+
+struct GlassRects { uint count, pad[3]; float4 at[64]; };  // filled by glassOnScreen
 
 kernel void tileResetKernel(device uint4* args [[buffer(10)]], uint id [[thread_position_in_grid]]) {
     args[id] = uint4(0, 1, 1, 0);
 }
 
 // List 0: tiles with something that may reflect, or an outline the coarser trace can have missed. List 1: the others.
-kernel void reflectTilesKernel(constant Uniforms& u [[buffer(0)]], device TileArgs* args [[buffer(10)]],
+kernel void reflectTilesKernel(constant Uniforms& u [[buffer(0)]], constant GlassRects& panes [[buffer(2)]], device TileArgs* args [[buffer(10)]],
                                device uint* lists [[buffer(11)]],
                                texture2d<float, access::read> geom [[texture(0)]],
                                texture2d<float, access::read> mat [[texture(1)]],
@@ -1142,8 +1145,12 @@ kernel void reflectTilesKernel(constant Uniforms& u [[buffer(0)]], device TileAr
                                uint2 id [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
     int2 size = int2(geom.get_width(), geom.get_height());
     float2 scale = float2(size) / float2(spec.get_width(), spec.get_height());
+    float2 tile = 8 / float2(spec.get_width(), spec.get_height()), uv0 = float2(id) * tile;
+    bool glass = false;
+    for (uint i = 0; i < panes.count && !glass; i++)
+        glass = all(uv0 - tile < panes.at[i].zw) && all(uv0 + 2 * tile > panes.at[i].xy);
     // glass is found by a ray per pixel, and MetalFX and the debug views read every pixel
-    bool busy = u.p8.w > 0.5 || u.skyLight.w > 0.5 || u.p4.x > 0.5, empty = false;
+    bool busy = glass || u.skyLight.w > 0.5 || u.p4.x > 0.5, empty = false;
     float lo = 1e9, hi = -1;
     int2 from = max(int2(floor(float2(id * 8) * scale)) - 1, int2(0)), to = min(int2(ceil(float2(id * 8 + 8) * scale)) + 1, size);
     for (int y = from.y; y < to.y && !busy; y++)
@@ -1158,7 +1165,7 @@ kernel void reflectTilesKernel(constant Uniforms& u [[buffer(0)]], device TileAr
         }
     busy = busy || (hi >= 0 && (empty || hi - lo > 0.1 * lo + 0.5));
     uint list = busy ? 0 : 1;
-    lists[list * grid.x * grid.y + atomic_fetch_add_explicit(&args[list].groups, 1, memory_order_relaxed)] = id.x | id.y << 16;
+    lists[list * grid.x * grid.y + atomic_fetch_add_explicit(&args[list].groups, 1, memory_order_relaxed)] = id.x | id.y << 16 | uint(glass) << 31;
 }
 
 // What the skipped tiles leave behind: no reflection here.
@@ -1202,7 +1209,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     outSpec.write(float4(0), id);
     outGeom.write(float4(0, 0, 0, -1), id);
     // glass in front of what the depth buffer holds: a clean mirror over whatever shows through
-    if (u.p2.z > 0.5 && u.p12.y > 0.5 && u.p8.w > 0.5) {
+    if (u.p2.z > 0.5 && u.p12.y > 0.5 && tiles[group.x] >> 31) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
         Hit pane = trace(s, u.camOff.xyz, look, far, GLASS);
@@ -1255,6 +1262,8 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     // nothing has moved here for a while: the average is as good with half the rays
     bool still = length_squared(u.camOff.xyz - u.prevCamOff.xyz) < 1e-6;
     if (still && at.rough >= 0.1 && frames >= 8) share *= 0.5;
+    // the same for mirrors, whose history never counts past a few frames; water keeps moving
+    if (still && at.rough < 0.1 && !water && frames >= 3) share *= 0.5;
     // the faint sheen of stone and the like: once it has an average, a few rays keep it up to date
     if (at.rough > 0.5 && at.metal < 0.5 && frames >= 8) share = max(share * mix(0.25, 1.0, saturate(seen * 5 - 0.25)), 0.02);
     // Evenly spread over neighbours and frames, so nothing waits long for its turn. With history to fall back on whole
