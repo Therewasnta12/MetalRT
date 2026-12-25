@@ -918,8 +918,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         u[203] = upscale;  // skyLight.w
         static bool mirrored = false;
         bool mirrors = u[76] > 0.5f;  // p2.x: reflections on
-        if (fresh || (mirrors && !mirrored)) u[55] = 1;  // prevCamOff.w: drop history; that of reflections is from before they went off
-        mirrored = mirrors;
+        if (fresh) u[55] = 1;  // prevCamOff.w: drop history
         if (fresh || gStreak == 0) u[INFO] = 1;
         int shadowMode = (int)u[73];  // p1.y
         NSUInteger fw = MAX(color.width / 4, (NSUInteger)1), fh = MAX(color.height / 4, (NSUInteger)1);
@@ -981,6 +980,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         if (!gOthers.empty()) gUse = getenv("METALRT_AB_ONLY") ? 1 : (frames++ / 16) % (gOthers.size() + 1);  // only: pictures from the first other shader
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
+        // just switched on: what the reflection history holds is from before they went off
+        id<MTLTexture> pastSpec = mirrored ? gSpec[old] : gPlain, pastSpecGeom = mirrored ? gSpecGeom[old] : gPlain;
+        mirrored = mirrors;
         NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
             gBloom[1], gMat, entities, before, lights, gCells, gTiles ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
@@ -1040,10 +1042,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             sortTiles(enc, f, @"reflectTilesKernel", @[ gGeom[cur], gMat, gSpec[2] ], gSpec[2]);
             runTiles(enc, f, @"reflectClearKernel", 1, gSpec[2], @[ gSpecGeom[cur] ]);
             runTiles(enc, f, @"reflectKernel", 0, gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],
-            gGeom[cur], gMat, gWorld[old], gSpec[old], gSpecGeom[old], skyMap, roof ]);
+            gGeom[cur], gMat, gWorld[old], pastSpec, pastSpecGeom, skyMap, roof ]);
         }
         bool smoothRefl = reflDenoise && mirrors;
-        if (smoothRefl) runTiles(enc, f, @"reflectTemporalKernel", 0, gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
+        if (smoothRefl) runTiles(enc, f, @"reflectTemporalKernel", 0, gSpec[2], @[ gSpec[2], gSpecGeom[cur], pastSpec, pastSpecGeom, gSpec[cur] ]);
         id<MTLTexture> spec = smoothRefl ? gSpec[cur] : gSpec[2];  // stays unfiltered as next frame's history
         if (denoise > 0 && smoothRefl) {
             runTiles(enc, f, @"reflectBlurKernel", 0, gSpec[2], @[ gSpec[cur], gSpecGeom[cur], gSpec[2] ], 1);
