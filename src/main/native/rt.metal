@@ -821,8 +821,8 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, constant Cine& k, textur
     if ((k.surf.x > 0 || k.surf.y > 0) && surf.hit && !foliage && !surf.water && metal < 0.5) {
         float2 g = groundAt(k, p - u.camOff.xyz);
         if (n.y > 0.7 && aboveRoof(u, roof, p) > -0.06) {
-            bool soaks = surf.albedo.g > 1.15 * max(surf.albedo.r, surf.albedo.b);  // shortcut: green means grass; needs a material flag if another green block must hold puddles
-            rough = mix(rough, min(rough, soaks ? 0.75 : mix(0.45, 0.05, puddleAt(u, p, g.x))), saturate(g.x * 1.5));
+            bool soaks = surf.albedo.g > 1.15 * max(surf.albedo.r, surf.albedo.b);  // shortcut: green means grass, which soaks up all but its puddles; needs a material flag for other green blocks
+            rough = mix(rough, min(rough, mix(soaks ? 0.75 : 0.45, 0.05, puddleAt(u, p, g.x))), saturate(g.x * 1.5));
             rough = mix(rough, 0.95, g.y);
         } else if (abs(n.y) < 0.3 && aboveRoof(u, roof, p + n * 0.3) > 0) rough = mix(rough, min(rough, 0.6), g.x);
     }
@@ -1790,7 +1790,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         }
         if (!lean && (k.surf.x > 0 || k.surf.y > 0) && !waterPx && u.p5.w < 0.5 && tag < 3.5 && !(tag > 1.5 && tag < 2.5)) {
             float3 rel = ray_ * dist, p = rel + u.camOff.xyz, n = normalize(nearGeom.xyz);
-            float2 ground = groundAt(k, rel), at_ = p.xz + p.y * 0.7 + u.p6.xy;
+            float2 ground = groundAt(k, rel), at_ = p.xz + (p.y + u.info.z) * 0.7 + u.p6.xy;  // world height: the mesh origin moves
             bool mapped = max(abs(rel.x), abs(rel.z)) <= 60;
             float over = mapped ? aboveRoof(u, roof, p - n * 0.03) + 0.03 * n.y : n.y > 0.7 ? 0 : -1;
             // drifts grow from patches, and a ragged edge hangs over the side of the block
@@ -1799,6 +1799,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float wet = mapped ? (aboveRoof(u, roof, p + n * 0.3) > -0.06 ? 1 : 0) : n.y > 0.7 ? 1 : 0.5;
             wet *= ground.x * (1 - snow) * (n.y > 0.5 ? 1 : 0.6);
             c *= 1 - (tag < 1.5 ? 0.3 : 0.1) * wet;  // water in the pores swallows light; metal only gets a film
+            float pool = n.y > 0.7 && tag < 1.5 ? puddleAt(u, p, ground.x) * wet : 0;
+            c *= 1 - 0.3 * pool;  // standing water, the same patches that mirror
             float3 day = min(u.ambient.rgb + 0.04 + u.skyLight.rgb, 1.0);
             c = mix(c, float3(0.90, 0.93, 0.97) * day * (0.94 + 0.06 * vnoise(at_ * 3, int2(1801, 1693), 0)), snow * 0.96);
             m.rgb = mix(m.rgb, float3(0.9), snow);
