@@ -54,6 +54,8 @@ final class Config {
     static {
         section = "General";
         toggle("enabled", "Ray tracing", true, "Master switch.");
+        toggle("exclusive", "Exclusive lighting", false,
+                "Ray tracing replaces vanilla light on nearby solid terrain. Needs coloured lights, bounce light and sun shadows.");
         choice("preset", "Preset", 0, "Your own settings are kept: choose Custom to get them back.",
                 "Custom", "Low", "Medium", "High", "Ultra");
         toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
@@ -142,6 +144,10 @@ final class Config {
         choice("shadows", "Sun shadows", 2, "Shadow map is faster, ray traced is sharper.", "Off", "Shadow map", "Ray traced");
         slider("shadowStrength", "Shadow strength", 0, 100, 45, "%", "");
         toggle("dynamicSun", "Time-of-day shadows", true, "Off keeps the sun or moon overhead.");
+        toggle("mfxDenoise", "MetalFX denoiser", false,
+                "Experimental: Apple's denoiser cleans bounce and lamp light. Uses more GPU.");
+        choice("sunRes", "Shadow resolution", 0, "Sun shadows on a finer grid than the other rays: crisper edges, slower. Ray traced mode only.",
+                "Same as rays", "Half", "Full");
         choice("shadowQuality", "Shadow quality", 1, "Rays across the sun's disc for soft edges (ray traced mode).",
                 "Low", "Medium", "High");
         toggle("softShadows", "Soft shadows", true, "Edges blur with distance, as from the real sun. Off is sharp and faster.");

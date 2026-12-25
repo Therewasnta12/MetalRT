@@ -33,6 +33,7 @@ struct Uniforms {
     float4 blockLight;  // the same for full block light
     float4 ambient;
     float4 p12;         // share of frames settled light rests, glass reflections, water absorption, reflections are averaged over frames
+    float4 p13;         // x 1 = MetalFX denoises bounce and lamp light, y 1 = exclusive lighting
 };
 
 // Sky, weather and camera effects; mirrors MetalRT.fillCine
@@ -829,6 +830,38 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, constant Cine& k, textur
     return {surf, p, n, v, dist, eps, rough, metal, albedo, foliage};
 }
 
+// How much of the sun's disc is seen: several rays across it, all blocked is umbra, some blocked is penumbra.
+// steady: the same rays every frame and pixel, for a pass that has no noise filter behind it.
+static float sunSeen(constant Uniforms& u, Scene s, primitive_acceleration_structure entities, float3 from, float3 base,
+                     bool onBlock, bool foliage, bool distant, bool steady, thread uint& seed) {
+    float3 sd = u.sunDir.xyz, side, up;
+    sunBasis(sd, side, up);
+    // p1.z 1 is the real sun: a disc 0.265 degrees in radius
+    float spread = foliage ? 0 : u.p1.z * 0.00463, spin = steady ? 0 : rnd(seed) * 6.2831853;
+    int count = distant || spread == 0 ? 1 : int(u.p8.z);
+    float lit = 0;
+    for (int i = 0; i < count; i++) {
+        int k = (i * (count / 2 + 1)) % count;  // consecutive rays land far apart
+        float radius = spread * sqrt((k + (steady ? 0.5 : rnd(seed))) / count), turn = spin + k * 2.399963;
+        float3 d = normalize(sd + (side * cos(turn) + up * sin(turn)) * radius);
+        float v;
+        if (foliage) {
+            // leaves close above only dim foliage: full shadow speckles, none leaves the lower blocks lit
+            Hit block = trace(s, from, d, distant ? 768 : 256, SOLID);
+            v = !block.hit ? 1 : block.leaves ? mix(0.35, 0.75, saturate(block.t / 12)) : 0;
+        } else v = clearPath(s, from, d, distant ? 768 : 256) ? 1 : 0;  // anything in the way will do
+        // from the surface itself, so feet stay attached to their shadow
+        if (v > 0 && hitsEntity(entities, base + d * (onBlock ? 0.0 : 0.15), d)) v = 0;
+        lit += v;
+        // fully lit or fully dark: not an edge, stop early (steady rays keep going, or the edge would have holes)
+        if (!steady && i == 1 && count > 2 && (lit == 0 || lit == 2)) {
+            count = 2;
+            break;
+        }
+    }
+    return lit / count;
+}
+
 kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
                         const device Quad* quads [[buffer(3)]],
                         depth2d<float, access::read> depthTex [[texture(0)]],
@@ -886,7 +919,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             if (abs(hGeom.read(q).w - length(was)) < 0.03 * dist + 0.1 && m.x >= 12)
                 samples = max(m.z - m.y * m.y, 0.0) < 0.04 * m.y * m.y + 1e-3 || m.x >= 32 ? 1 : (samples + 1) / 2;
             // whole 8x8 groups rest in turn, see reflectKernel
-            rest = cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
+            rest = u.p13.x < 0.5 && cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
                 && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < u.p12.x;
         }
     }
@@ -920,32 +953,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         if (!foliage && dot(n, sd) <= 0) sun = 0;
         else if (mode == 1) sun = shadowFromMap(u, smap, from - u.camOff.xyz, max(dot(n, sd), 0.2));
         else {
-            // several rays across the sun's disc: all blocked is umbra, some blocked is penumbra
-            float3 side, up;
-            sunBasis(sd, side, up);
-            // p1.z 1 is the real sun: a disc 0.265 degrees in radius
-            float spread = foliage ? 0 : u.p1.z * 0.00463, spin = rnd(seed) * 6.2831853;
-            int count = distant || spread == 0 ? 1 : int(u.p8.z);
-            float lit = 0;
-            for (int i = 0; i < count; i++) {
-                int k = (i * (count / 2 + 1)) % count;  // consecutive rays land far apart
-                float radius = spread * sqrt((k + rnd(seed)) / count), turn = spin + k * 2.399963;
-                float3 d = normalize(sd + (side * cos(turn) + up * sin(turn)) * radius);
-                float v;
-                if (foliage) {
-                    // leaves close above only dim foliage: full shadow speckles, none leaves the lower blocks lit
-                    Hit block = trace(s, from, d, distant ? 768 : 256, SOLID);
-                    v = !block.hit ? 1 : block.leaves ? mix(0.35, 0.75, saturate(block.t / 12)) : 0;
-                } else v = clearPath(s, from, d, distant ? 768 : 256) ? 1 : 0;  // anything in the way will do
-                // from the surface itself, so feet stay attached to their shadow
-                if (v > 0 && hitsEntity(entities, p + n * eps + d * (surf.hit ? 0.0 : 0.15), d)) v = 0;
-                lit += v;
-                if (i == 1 && count > 2 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
-                    count = 2;
-                    break;
-                }
-            }
-            sun = lit / count;
+            sun = sunSeen(u, s, entities, from, p + n * eps, surf.hit, foliage, distant, false, seed);
         }
         // the shadow map only knows blocks
         if (mode == 1 && sun > 0 && hitsEntity(entities, p + n * eps + sd * (surf.hit ? 0.0 : 0.15), sd)) sun = 0;
@@ -1138,6 +1146,35 @@ struct TileArgs { atomic_uint groups; uint y, z, pad; };
 static uint2 tileAt(const device uint* tiles, uint i) { return uint2(tiles[i] & 0xffff, tiles[i] >> 16 & 0x7fff) * 8; }
 
 struct GlassRects { uint count, pad[3]; float4 at[64]; };  // filled by glassOnScreen
+
+// Sun visibility on its own grid, finer than the other rays: nothing filters or stretches it, so edges stay crisp.
+// shortcut: the trace pass still casts its own sun rays for stained glass and as the coarse value; drop them if they cost
+kernel void sunKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
+                      const device Quad* quads [[buffer(3)]], primitive_acceleration_structure entities [[buffer(4)]],
+                      constant Cine& cine [[buffer(8)]], depth2d<float, access::read> depthTex [[texture(0)]],
+                      texture2d<float, access::read> roof [[texture(1)]], texture2d<float, access::write> out [[texture(2)]],
+                      uint2 id [[thread_position_in_grid]]) {
+    Scene s = {accel, quads};
+    float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
+    int2 c = int2(uv * float2(depthTex.get_width(), depthTex.get_height()));
+    float d = depthTex.read(uint2(c));
+    float sun = 1;
+    if (u.sunColor.w > 0.5 && !skipPixel(u, s, uv, d)) {
+        Surface at = surfaceAt(u, s, cine, roof, depthTex, c, d);
+        float3 base = at.p + at.n * at.eps, sd = u.sunDir.xyz;
+        uint seed = 0;
+        if (at.surf.hit && at.surf.emit > 0) sun = 1;
+        else if (!at.foliage && dot(at.n, sd) <= 0) sun = 0;
+        else sun = sunSeen(u, s, entities, at.foliage ? at.p + sd * 0.9 : base, base, at.surf.hit, at.foliage, at.dist > 256, true, seed);
+        // behind stained glass the trace pass counts the sun as a coloured lamp instead
+        if (sun > 0 && at.dist <= 256 && u.p8.w > 0.5) {
+            Hit pane = trace(s, base, sd, 256, GLASS);
+            float3 through = mix(float3(1), pane.albedo, 0.85);
+            if (pane.hit && min3(through.x, through.y, through.z) < 0.98) sun = 0;
+        }
+    }
+    out.write(float4(sun, 0, 0, 0), id);
+}
 
 kernel void tileResetKernel(device uint4* args [[buffer(10)]], uint id [[thread_position_in_grid]]) {
     args[id] = uint4(0, 1, 1, 0);
@@ -1580,7 +1617,9 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> skyView [[texture(15)]],
                             texture2d<float, access::read> roof [[texture(16)]], texture2d<float, access::sample> skyMap [[texture(17)]],
                             constant Fluids& fluids [[buffer(9)]],
+                            texture2d<float, access::sample> sunFine [[texture(19)]],
                             texture2d<float, access::read> specFull [[texture(18)]],  // by MetalFX
+                            const device uint* record [[buffer(13)]],
                             const device uint* tiles [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
                             uint2 local [[thread_position_in_threadgroup]]) {
     uint2 id = tileAt(tiles, group.x) + local;
@@ -1719,6 +1758,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
     float3 c = src.rgb;
     bool air = u.p5.w < 0.5 && k.haze.w > 0.5;
     float cloudy = dist >= 0 && air ? cloudShade(k, cloudShadow, normalize(unproject(u, uv, 0.5)) * dist) : 1;
+    // finer sun rays replace the stretched ones (water keeps the value of its own surface)
+    if (sunFine.get_width() > 1 && surface && !waterPx) r.a = sunFine.sample(sm, uv).r;
     r.a *= cloudy;
     // how the sky's light differs in hue from noon's, which is what the raster image was lit with
     float3 hue = 1;
@@ -1807,8 +1848,26 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             if (k.fall.x > 0 && n.y > 0.7 && dist < 20 && wet > 0.1)  // splashes
                 c += dot(day, float3(0.3333)) * rings(p.xz + u.p6.xy, u.p6.z, k.fall.x).z * 0.25 * wet * (1 - dist / 20);
         }
+        // exclusive lighting: this pixel is terrain we saw being drawn, so take vanilla's light out and put ours in
+        uint key = u.p13.y > 0.5 && !waterPx && tag < 3.5 ? record[id.y * out.get_width() + id.x] : 0;
+        bool exact = key != 0 && abs(int(key >> 16) - int(as_type<uint>(d) >> 16)) <= 1;
+        float3 vanilla = c;
+        if (exact) {
+            // shortcut: depths within ~1% match, so something flat lying on terrain takes its light; store more depth bits if it shows
+            float3 van = float3((key >> 10) & 31, (key >> 5) & 31, key & 31) / 31;
+            // under the sky, shadows are as strong as the slider says; elsewhere only what the rays see gets sun
+            float seen = key & 0x8000 ? mix(1.0, r.a, saturate(u.p1.w)) : r.a;
+            float direct = u.p1.y > 0.5 ? seen * saturate(1.5 * dot(normalize(nearGeom.xyz), u.sunDir.xyz)) : 0;
+            float3 sunlight = u.sunColor.w > 0.5 ? u.sunColor.rgb * direct * 0.8 : float3(0);
+            float3 ours = (u.ambient.rgb + 0.04 + sunlight + l.rgb * u.p1.x * 2) * l.a;
+            float3 lift = 1 / max(van * van, 0.04);
+            float3 albedo = saturate(c * lift);
+            c *= min(min(ours, 1.25) * lift, 3.0);  // capped: particles and rain sit on this depth too
+            // lamp light falls mostly on the block's average colour, as in the normal mode, or dark rooms turn gritty
+            c += mix(m.rgb * 0.9, albedo, saturate(dot(c, float3(0.333)) * 3)) * r.rgb * l.a * saturate(1 - c);
+        }
         float3 base = c;
-        c *= l.a;
+        if (!exact) c *= l.a;
         if (waterPx) c = toDisplay(toLinear(c) * hue);
         // water swallows red first: deep floors turn blue-green, shallows stay clear
         if (waterPx && u.p12.z > 0 && u.p5.w < 0.5 && !isSky(d)) {
@@ -1817,7 +1876,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float3 glow = float3(0.004, 0.030, 0.040) * (0.25 + 2 * luma(u.sunColor.rgb) * r.a);
             c = toDisplay(toLinear(c) * left + glow * (1 - left));
         }
-        if (u.p1.y > 0.5 && u.sunColor.w > 0.5) {
+        if (!exact && u.p1.y > 0.5 && u.sunColor.w > 0.5) {
             // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
             float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
             // that share carries the light's colour (at unchanged luminance) and is lost in shadow
@@ -1826,9 +1885,9 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float tinted = u.p1.y > 0.5 && dot(nearGeom.xyz, nearGeom.xyz) < 12 ? 1 : 0;
             c *= 1 - strength * (1 - r.a * mix(float3(1), chroma, tinted));
         }
-        c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
+        if (!exact) c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
         float brightest = max3(r.r, r.g, r.b);
-        if (brightest > 0 && !waterPx && tag < 3.5) {
+        if (!exact && brightest > 0 && !waterPx && tag < 3.5) {
             // vanilla block light is always orange: recolour it to the light that really arrives here
             float day = saturate(dot(u.sunColor.rgb, float3(0.333))) * r.a * u.sunColor.w;
             float share = saturate(brightest * 6) * (1 - 0.85 * day);
@@ -1921,7 +1980,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
                 c = shape.w < 0 ? mix(c, molten(0.12) + luma(c) * 0.12, saturate(-shape.w)) : mix(c, molten(0.55 + 0.45 * shape.w), saturate(shape.w) * 0.8);
             }
         }
-        c = mix(base, c, near);
+        c = mix(exact ? vanilla : base, c, near);
     }
     // past the traced distance the sun still has its colour and clouds still shade the land
     float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
@@ -2110,6 +2169,34 @@ kernel void motionKernel(constant Uniforms& u [[buffer(0)]],
     if (now.w > 0 && then.w > 0) motion = (now.xy / now.w - then.xy / then.w) * 0.5;
     else known = false;
     out.write(float4(motion, !known ? -1 : sky_ ? 1e5 : length(was), dist), id);
+}
+
+// What the MetalFX denoiser asks to know about each ray pixel. Depth is reversed: near / distance, sky 0.
+// shortcut: motion is the camera's only, so moving entities can trail; add their vertices as motionKernel does if they do
+kernel void guideKernel(constant Uniforms& u [[buffer(0)]], texture2d<float, access::read> geom [[texture(0)]],
+                        texture2d<float, access::write> normal [[texture(1)]], texture2d<float, access::write> depth [[texture(2)]],
+                        texture2d<float, access::write> motion [[texture(3)]], texture2d<float, access::write> diffuse [[texture(4)]],
+                        texture2d<float, access::write> specular [[texture(5)]], texture2d<float, access::write> rough [[texture(6)]],
+                        uint2 id [[thread_position_in_grid]]) {
+    float4 g = geom.read(id);
+    float2 uv = (float2(id) + 0.5) / float2(depth.get_width(), depth.get_height());
+    bool sky_ = g.w < 0;
+    float3 rel = viewDir(u, uv) * (sky_ ? 1.0 : g.w);
+    float3 was = sky_ ? rel : rel + u.camOff.xyz - u.prevCamOff.xyz;
+    float4 now = u.cleanViewProj * float4(rel, sky_ ? 0 : 1), then = u.prevCleanViewProj * float4(was, sky_ ? 0 : 1);
+    float2 move = now.w > 0 && then.w > 0 ? (then.xy / then.w - now.xy / now.w) * 0.5 : float2(0);
+    normal.write(float4(sky_ ? float3(0, 1, 0) : normalize(g.xyz), 0), id);
+    depth.write(float4(sky_ ? 0 : saturate(0.05 / max(g.w, 0.05))), id);
+    motion.write(float4(move, 0, 0), id);
+    diffuse.write(float4(1), id);  // the light is kept apart from the surface's colour
+    specular.write(float4(0), id);
+    rough.write(float4(1), id);
+}
+
+// MetalFX's colour with the alpha (ambient occlusion, sun) of our own filtered light
+kernel void mergeKernel(texture2d<float, access::read> clean [[texture(0)]], texture2d<float, access::read> ours [[texture(1)]],
+                        texture2d<float, access::write> out [[texture(2)]], uint2 id [[thread_position_in_grid]]) {
+    out.write(float4(max(finite(clean.read(id).rgb), 0.0), ours.read(id).a), id);
 }
 
 static bool sameDepth(float a, float b) { return abs(a - b) < 0.05 * b + 0.2; }

@@ -54,6 +54,7 @@ processResources {
     from(tasks.named('compileNative'))
     from('src/main/native/rt.metal')
     from('src/main/native/cinematic.metal')
+    from('src/main/native/record.metal')
     from('src/main/native/acoustics.metal')
     inputs.property 'version', project.version
     filesMatching('fabric.mod.json') { expand version: project.version }

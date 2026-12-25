@@ -32,6 +32,11 @@ final class Native {
     /** Memory footprint of the whole game process, as Activity Monitor shows it. */
     static native long memoryBytes();
 
+    /** A pipeline for MetalRender's opaque terrain that also notes each pixel's vanilla light; 0 if it cannot be built. */
+    static native long terrainPipeline(long colorTexture, String source);
+
+    static native void bindRecord(long encoder, long colorTexture);
+
     static native float gpuMillis();
 
     static native float interpMillis();
@@ -50,7 +55,7 @@ final class Native {
 
     static native String render(long mrContext, long colorTexture, long depthTexture, ByteBuffer uniforms, int uniformBytes,
             ByteBuffer cine, int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean denoiseReflections, boolean bloom,
-            int antiAlias, boolean motion, String shaderSource);
+            int antiAlias, boolean motion, String shaderSource, int sunDiv);
 
     /** Draws the sky into the world's picture before anything else is drawn. Null on success, else a message. */
     static native String paintSky(long mrContext, long colorTexture, ByteBuffer cine, int cloudDivisor, String shaderSource);
@@ -72,6 +77,17 @@ final class Native {
         try (InputStream rt = resource("/rt.metal"); InputStream cinematic = resource("/cinematic.metal")) {
             return new String(rt.readAllBytes(), StandardCharsets.UTF_8) + new String(cinematic.readAllBytes(), StandardCharsets.UTF_8);
         }
+    }
+
+    /** MetalRender's own terrain headers, then ours. */
+    static String recordSource() throws IOException {
+        StringBuilder source = new StringBuilder();
+        for (String name : new String[] {"/native/shaders/terrain_decode.h", "/native/shaders/terrain_shade.h", "/record.metal"}) {
+            try (InputStream in = resource(name)) {
+                source.append(new String(in.readAllBytes(), StandardCharsets.UTF_8).replaceAll("(?m)^#include \"terrain_.*$", ""));
+            }
+        }
+        return source.toString();
     }
 
     private static InputStream resource(String name) throws IOException {
