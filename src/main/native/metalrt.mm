@@ -16,11 +16,13 @@
 static id<MTLDevice> gDevice;
 static id<MTLCommandQueue> gQueue;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipes;
-// Profiling only: METALRT_AB=<rt.metal>[:<rt.metal>...] takes turns with the built-in shader (B) every 16 frames,
-// so all (A1, A2...) are timed under the same clocks and load.
+// Profiling only: METALRT_AB=<rt.metal>[:<rt.metal>...] takes turns with the built-in shader (B) every 24 frames,
+// so all (A1, A2...) are timed under the same clocks and load. They share their history, so the first 8 frames of a turn are
+// not counted.
 static std::vector<NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *> gOthers;
 static size_t gUse = 0;  // 0 is the built-in shader
-static std::string variant() { return gOthers.empty() ? "" : gUse ? "A" + std::to_string(gUse) + "." : "B."; }
+static bool gWarmUp = false;
+static std::string variant() { return gOthers.empty() ? "" : gWarmUp ? "-" : gUse ? "A" + std::to_string(gUse) + "." : "B."; }
 // Orders our queue against MetalRender's Metal 4 queue without stalling the CPU.
 static id<MTLSharedEvent> gEvent;
 static uint64_t gEventValue = 0;
@@ -74,6 +76,7 @@ static std::map<std::string, std::vector<double>> gSamples;
 static std::mutex gSampleLock;  // the build command buffer reports from another thread
 static NSUInteger gWidth = 0, gHeight = 0;
 static void sample(const std::string &name, double value) {
+    if (name[0] == '-') return;  // a warm-up frame
     std::lock_guard<std::mutex> lock(gSampleLock);
     auto &v = gSamples[name];
     if (v.size() < 4096) v.push_back(value);
@@ -831,7 +834,7 @@ extern "C" JNIEXPORT jlong JNICALL JNI(memoryBytes)(JNIEnv *, jclass) {
     return (jlong)info.phys_footprint;
 }
 
-// "name median p95 samples" per line, then clears.
+// "name median p95 p99 samples" per line, then clears.
 extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
     std::lock_guard<std::mutex> lock(gSampleLock);
     std::string out = "size " + std::to_string(gWidth) + "x" + std::to_string(gHeight) + "\n";
@@ -839,7 +842,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
         std::vector<double> &v = p.second;
         std::sort(v.begin(), v.end());
         char line[160];
-        snprintf(line, sizeof(line), "%-24s %9.3f %9.3f %5zu\n", p.first.c_str(), v[v.size() / 2], v[v.size() * 95 / 100], v.size());
+        snprintf(line, sizeof(line), "%-24s %9.3f %9.3f %9.3f %5zu\n", p.first.c_str(), v[v.size() / 2], v[v.size() * 95 / 100],
+                 v[v.size() * 99 / 100], v.size());
         out += line;
     }
     gSamples.clear();
@@ -1053,7 +1057,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         gHeight = color.height;
 
         static uint64_t frames = 0;
-        if (!gOthers.empty()) gUse = getenv("METALRT_AB_ONLY") ? 1 : (frames++ / 16) % (gOthers.size() + 1);  // only: pictures from the first other shader
+        if (!gOthers.empty()) gUse = getenv("METALRT_AB_ONLY") ? 1 : (frames / 24) % (gOthers.size() + 1), gWarmUp = frames++ % 24 < 8;  // only: pictures from the first other shader
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
         // just switched on: what the reflection history holds is from before they went off
@@ -1189,13 +1193,15 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
 
         MTL4CommitOptions *options = [MTL4CommitOptions new];
         double committed = now();
+        std::string shaders = variant();
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
             if (gProfile) sample("latency.commit-to-done", now() - committed);  // queueing included
             if (done.error) fprintf(stderr, "MetalRT: %s\n", done.error.localizedDescription.UTF8String);
             gGpuMs = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
             if (gProfile) {
                 static double lastEnd = 0, lastStart = 0;  // seconds, GPU clock
-                sample("total.commit", gGpuMs);
+                sample(shaders + "total.commit", gGpuMs);
+                sample("mem.metal.MB", gDevice.currentAllocatedSize / 1048576.0);  // the whole game's
                 if (lastEnd) sample("gpu.between", (done.GPUStartTime - lastEnd) * 1000), sample("gpu.period", (done.GPUStartTime - lastStart) * 1000);
                 lastEnd = done.GPUEndTime;
                 lastStart = done.GPUStartTime;
