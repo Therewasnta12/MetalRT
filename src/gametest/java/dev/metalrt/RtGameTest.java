@@ -8,6 +8,13 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContex
 public class RtGameTest implements FabricClientGameTest {
     @Override
     public void runTest(ClientGameTestContext context) {
+        // reflections are judged at the settings most likely to show their faults
+        Config.set("renderScale", 2);
+        Config.set("rays", 3);
+        Config.set("lightBounces", 3);
+        Config.set("temporal", 97);
+        Config.set("denoise", 5);
+        Config.set("tonemap", 1);
         try (TestSingleplayerContext world = context.worldBuilder().create()) {
             var server = world.getServer();
             server.runCommand("gamemode spectator @a");
@@ -31,7 +38,20 @@ public class RtGameTest implements FabricClientGameTest {
                     "fill 6 -60 17 12 -60 17 minecraft:oak_fence",
                     "fill 11 -60 14 11 -58 14 minecraft:cobblestone_wall",
                     "setblock -8 -60 3 minecraft:glass",
-                    "setblock -10 -60 16 minecraft:glowstone" }) {
+                    "setblock -10 -60 16 minecraft:glowstone",
+                    // rough to smooth, side by side
+                    "fill -12 -61 1 -9 -61 5 minecraft:packed_ice",
+                    "fill -8 -61 1 -5 -61 5 minecraft:quartz_block",
+                    "fill -4 -61 1 -1 -61 5 minecraft:polished_andesite",
+                    "fill 0 -61 1 3 -61 5 minecraft:oak_planks",
+                    "fill 4 -61 1 7 -61 5 minecraft:iron_block",
+                    "setblock 9 -60 3 minecraft:anvil",
+                    "fill 8 -61 1 12 -61 5 minecraft:stone",
+                    // a closed room with one light, for reflections in the dark
+                    "fill 20 -61 0 30 -56 10 minecraft:deepslate hollow",
+                    "fill 21 -61 1 29 -61 9 minecraft:polished_blackstone",
+                    "fill 29 -60 2 29 -58 8 minecraft:iron_block",
+                    "setblock 25 -60 8 minecraft:glowstone" }) {
                 server.runCommand(c);
             }
             context.waitTicks(200);
@@ -40,6 +60,16 @@ public class RtGameTest implements FabricClientGameTest {
             views(context, "iron-side");
             server.runCommand("tp @a 3 -58 4 40 15");
             views(context, "gold-side");
+            server.runCommand("tp @a 0 -57 -4 0 24");
+            views(context, "materials");
+            server.runCommand("tp @a 0.6 -57 -4 4 24");
+            context.waitTicks(2);
+            context.takeScreenshot("materials-just-moved");
+            server.runCommand("tp @a 22 -58 2 -60 20");
+            views(context, "dark-room");
+            server.runCommand("time set 18000");
+            server.runCommand("tp @a 0 -57 -4 0 24");
+            views(context, "night");
             server.runCommand("time set 11000");
             server.runCommand("tp @a 0 -50 -1 0 38");
             views(context, "evening-high");

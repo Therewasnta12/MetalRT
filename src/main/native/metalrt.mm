@@ -48,6 +48,7 @@ static std::vector<float> gEntityVerts;  // posed entity quads, replaced every f
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
 static id<MTLTexture> gWave[2], gField, gCount[2];  // water simulation, denoiser history length
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
+static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3
 static int gIdx = 0;
 
 static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
@@ -75,7 +76,7 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
     table.maxBufferBindCount = 5;
-    table.maxTextureBindCount = 10;
+    table.maxTextureBindCount = 12;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
@@ -216,11 +217,12 @@ static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
 }
 
 // Returns true when history is invalid.
-static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes) {
+static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes, bool fineSpec) {
     NSUInteger w = color.width, h = color.height;
     NSUInteger rw = MAX(w / div, (NSUInteger)1), rh = MAX(h / div, (NSUInteger)1);
+    NSUInteger sdiv = fineSpec ? MAX(div / 2, (NSUInteger)1) : div;  // reflection resolution
     bool changed = !gColor || gColor.width != w || gColor.height != h || gColor.pixelFormat != color.pixelFormat ||
-                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh;
+                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh || gSpec[0].width != MAX(w / sdiv, (NSUInteger)1);
     if (changed) {
         gColor = makeTexture(color.pixelFormat, w, h);
         gDepth = makeTexture(depth.pixelFormat, w, h);
@@ -239,6 +241,8 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
             gWave[i] = makeTexture(MTLPixelFormatRGBA32Float, 512, 512);
         }
         gField = makeTexture(MTLPixelFormatRG16Float, 512, 512);
+        for (int i = 0; i < 4; i++) gSpec[i] = makeTexture(MTLPixelFormatRGBA16Float, MAX(w / sdiv, (NSUInteger)1), MAX(h / sdiv, (NSUInteger)1));
+        for (int i = 0; i < 2; i++) gSpecGeom[i] = makeTexture(MTLPixelFormatRGBA32Float, gSpec[0].width, gSpec[0].height);
     }
     if (!gShadow || gShadow.width != shadowRes) gShadow = makeTexture(MTLPixelFormatR32Float, shadowRes, shadowRes);
     return changed;
@@ -313,10 +317,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             env->ReleaseStringUTFChars(shader, src);
             if (error) return fail(error);
         }
-        bool fresh = resize(color, depth, div, shadowRes);
-
         float u[256] = {0};
         memcpy(u, env->GetDirectBufferAddress(uniforms), MIN((size_t)uniformBytes, sizeof(u)));
+        bool fresh = resize(color, depth, div, shadowRes, u[111] > 0.5f);  // p10.w: reflection quality
         if (fresh) u[55] = 1;  // prevCamOff.w: drop history
         int shadowMode = (int)u[73];  // p1.y
 
@@ -344,6 +347,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             gBloom[1], gMat, gAccel, gQuads, entities ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
         [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
+        [keep addObjectsFromArray:@[ gSpec[0], gSpec[1], gSpec[2], gSpec[3], gSpecGeom[0], gSpecGeom[1] ]];
         [keep addObjectsFromArray:gUsed];
         f.keep = keep;
         [f.resident removeAllAllocations];
@@ -377,12 +381,20 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             l = ol;
             r = orf;
         }
+        run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur] ]);
+        run(enc, f, @"reflectTemporalKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
+        id<MTLTexture> spec = gSpec[cur];  // stays unfiltered as next frame's history
+        if (denoise > 0) {
+            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[cur], gSpecGeom[cur], gSpec[2] ], 1);
+            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[3] ], 2);
+            spec = gSpec[3];
+        }
         if (bloom) {
             run(enc, f, @"brightKernel", gBloom[0], @[ gColor, r, gBloom[0], gGeom[cur] ]);
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[0], gBloom[1] ], 0);
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
         }
-        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField ]);
+        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur] ]);
         if (aa) {  // gColor has been consumed, so it takes the smoothed picture
             run(enc, f, @"fxaaKernel", gOut, @[ gOut, gColor ]);
             copy(enc, @[ gColor ], @[ color ]);

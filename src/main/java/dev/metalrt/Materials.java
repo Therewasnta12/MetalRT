@@ -15,6 +15,7 @@ final class Materials {
             else if (name.contains("portal") || name.contains("amethyst")) rgb = 0xA050FF;
             else rgb = 0xFFB060;
         }
+        if (name.contains("netherite_block")) rgb = 0x70686A;  // its near-black map colour would not reflect at all
         return 0xFF000000 | (rgb & 0x00FF00) | (rgb >> 16 & 0xFF) | (rgb & 0xFF) << 16;
     }
 
@@ -29,15 +30,14 @@ final class Materials {
                 || name.contains("lapis_block") || name.contains("redstone_block") || name.contains("amethyst_block")
                 || name.contains("quartz") || name.contains("obsidian") || name.contains("glazed") || name.contains("ice"))) {
             rough = 0.04f;  // the pack's polished surfaces mirror sharply
-            if (name.endsWith("_block") && !name.contains("quartz")) metal = 0.45f;
         }
         else if (!weathered && (name.contains("iron_block") || name.contains("gold_block") || name.contains("copper")
                 || name.contains("netherite_block"))) {
-            rough = 0.08f;
+            rough = name.contains("gold") ? 0.12f : name.contains("copper") ? 0.2f : name.contains("netherite") ? 0.35f : 0.25f;
             metal = 1;
         } else if (!weathered && (name.contains("anvil") || name.contains("chain") || name.contains("cauldron")
                 || name.contains("hopper") || name.startsWith("iron_") || name.equals("bell"))) {
-            rough = 0.3f;
+            rough = 0.45f;
             metal = 1;
         } else if (name.contains("glazed")) rough = 0.06f;
         else if (name.contains("ice") || name.contains("diamond_block") || name.contains("emerald_block")) rough = 0.12f;
