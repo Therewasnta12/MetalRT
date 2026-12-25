@@ -43,7 +43,7 @@ tasks.register('compileNative', Exec) {
     doFirst { nativeDir.get().dir('jar').asFile.mkdirs() }
     commandLine 'xcrun', '--sdk', 'macosx', 'clang++', '-arch', 'arm64', '-mmacosx-version-min=26.0', '-std=c++17',
             '-fobjc-arc', '-O2', '-Wall', '-dynamiclib', "-I$jdk/include", "-I$jdk/include/darwin",
-            '-framework', 'Metal', '-framework', 'Foundation', 'src/main/native/metalrt.mm',
+            '-framework', 'Metal', '-framework', 'Foundation', '-framework', 'IOKit', 'src/main/native/metalrt.mm',
             'src/main/native/acoustics.mm',
             '-o', nativeDir.get().file('jar/libmetalrt.dylib').asFile.path
 }
