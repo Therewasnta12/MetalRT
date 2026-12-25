@@ -1570,7 +1570,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::write> out [[texture(6)]],
                             depth2d<float, access::read> depthTex [[texture(7)]],
                             texture2d<float, access::sample> field [[texture(8)]],
-                            texture2d<float, access::read> spec [[texture(9)]],
+                            texture2d<float, access::sample> spec [[texture(9)]],
                             texture2d<float, access::read> specGeom [[texture(10)]],
                             constant Cine& k [[buffer(8)]],
                             texture2d<float, access::sample> fog [[texture(11)]],
@@ -1694,7 +1694,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
     float sw = 0, firstTag = 0;
     int alike = 0;
     bool mirrors = u.p2.x > 0.5;  // if not, nothing was written to these buffers
-    for (int i = 0; mirrors && i < 4; i++) {
+    float4 seen = mirrors ? spec.gather(sm, uv, int2(0), component::w) : float4(0);  // most pixels reflect nothing
+    for (int i = 0; any(seen > 0) && i < 4; i++) {
         int2 o = int2(i & 1, i >> 1);
         uint2 q = uint2(clamp(int2(floor(sat)) + o, int2(0), ssize - 1));
         float4 sg = specGeom.read(q);
