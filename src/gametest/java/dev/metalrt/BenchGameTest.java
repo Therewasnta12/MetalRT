@@ -72,6 +72,11 @@ public class BenchGameTest implements FabricClientGameTest {
                 context.runOnClient(mc -> mc.options.fullscreen().set(false));
                 return;
             }
+            if ("relight".equals(only)) {
+                buildHall(context, server);
+                relight(context, server);
+                return;
+            }
             if ("smoke".equals(only)) {
                 smoke(context, server);
                 return;
@@ -122,6 +127,23 @@ public class BenchGameTest implements FabricClientGameTest {
         System.out.println("SMOKE " + profile + "END");
         // "name median p95 samples": the highest count is what matters
         if (profile.lines().noneMatch(l -> l.startsWith("count.blasBuilt") && Double.parseDouble(l.trim().split("\\s+")[2]) > 0)) throw new AssertionError("the new wall never reached the scene");
+        relight(context, server);
+    }
+
+    /** Lamps switching on change light and colour, not shape: the structures must stay, and the picture must follow. */
+    private static void relight(ClientGameTestContext context, TestServerContext server) {
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp");
+        server.runCommand("tick freeze");  // flowing water changes shape all the time
+        context.waitTicks(80);
+        context.takeScreenshot("relight-off");
+        context.runOnClient(mc -> Native.profile());
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp[lit=true]");
+        context.waitTicks(80);
+        context.takeScreenshot("relight-on");
+        String profile = context.computeOnClient(mc -> Native.profile());
+        server.runCommand("tick unfreeze");
+        System.out.println("RELIGHT " + profile + "END");
+        if (profile.lines().noneMatch(l -> l.startsWith("cpu.refreshMaterials"))) throw new AssertionError("a light change rebuilt the scene");
     }
 
     /** Things falling into a water and a lava pool: one impact each, bigger for heavier and faster, and none left over. */
@@ -138,6 +160,12 @@ public class BenchGameTest implements FabricClientGameTest {
             String pool = x < 0 ? "water" : "lava";
             server.runCommand("tp @a " + x + " 184 -3 0 32");
             if (look) {
+                for (int style : new int[] { 1, 2 }) {
+                    Config.set("splashStyle", style);
+                    drop(context, server, pool + "-ring" + style + "-stone", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
+                    drop(context, server, pool + "-ring" + style + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
+                }
+                Config.set("splashStyle", 0);
                 drop(context, server, pool + "-stone-fast", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
                 drop(context, server, pool + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
                 for (int view : new int[] { 5, 6 }) {
@@ -171,19 +199,22 @@ public class BenchGameTest implements FabricClientGameTest {
         measure(context, "fluids off");
         Config.set("fluids", 1);
         measure(context, "fluids idle");
-        for (int q : new int[] { 0, 2, 3 }) {
+        for (int[] run : new int[][] { { 0, 0 }, { 2, 0 }, { 3, 0 }, { 2, 1 }, { 2, 2 } }) {
+            int q = run[0], style = run[1];
             Config.set("fluidQuality", q);
+            Config.set("splashStyle", style);
             context.waitTicks(20);
             context.runOnClient(mc -> Native.profile());
             for (int i = 0; i < 24; i++) {
                 server.runCommand(String.format(item, (i % 2 == 0 ? -8 + i % 5 : 3 + i % 5) + " 187 " + (2 + i % 7), "0d,-1d,0d", i % 3 == 0 ? "iron_block" : "stone"));
                 context.waitTicks(5);
-                if (i == 14) context.takeScreenshot("fluid-busy-q" + q);
+                if (i == 14) context.takeScreenshot("fluid-busy-q" + q + "-style" + style);
             }
-            report(context, "fluids busy quality " + q);
+            report(context, "fluids busy quality " + q + " style " + style);
             server.runCommand("kill @e[type=item]");
         }
         Config.set("fluidQuality", 2);
+        Config.set("splashStyle", 0);
         Config.set("emergency", 1);
         context.waitTicks(5);
         if (!context.computeOnClient(mc -> Fluids.EVENTS_ALIVE.isEmpty() && !Fluids.replacesSplash()))

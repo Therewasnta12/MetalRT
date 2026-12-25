@@ -38,6 +38,7 @@ static std::vector<uint32_t> gPendingQuads;
 // quads are solid, how many glass (the rest is water), first quad in the sent corners or -1 if they are unchanged
 static const int kSection = 11;
 static std::vector<int32_t> gPendingSections;
+static std::vector<int32_t> gBuiltSections;  // the table gAccel was built from, as geometryOf() returns it
 struct Box { simd_float3 lo, hi; };
 
 struct Blas {
@@ -92,7 +93,7 @@ static id<MTL4ArgumentTable> gTable;
 static const int kConstants[] = {0, 1, 2, 4, 8, 16};
 static std::atomic<float> gGpuMs{0};
 static std::vector<float> gFluids;  // struct Fluids in rt.metal
-static id<MTLRenderPipelineState> gDropPipe, gCrownPipe;
+static id<MTLRenderPipelineState> gDropPipe, gCrownPipe, gRingPipe;
 static const NSUInteger kFluidsAt = 3072, kFluidsMax = 32 + 16 * 80;  // in the constants buffer
 static const NSUInteger kGlassAt = 4608, kGlassMax = 64;  // glassOnScreen: how many, then a float4 each
 static_assert(kFluidsAt + kFluidsMax <= kGlassAt, "fluid and glass data overlap");
@@ -139,9 +140,9 @@ static id<MTLLibrary> gLibrary;
 // Needs the picture's pixel format, so it waits for the first frame.
 static NSString *makeSplashPipes(MTLPixelFormat format) {
     NSError *err = nil;
-    for (int crown = 0; crown < 2; crown++) {
+    for (int kind = 0; kind < 3; kind++) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = [gLibrary newFunctionWithName:crown ? @"crownVertex" : @"dropVertex"];
+        d.vertexFunction = [gLibrary newFunctionWithName:@[ @"dropVertex", @"crownVertex", @"ringVertex" ][kind]];
         d.fragmentFunction = [gLibrary newFunctionWithName:@"splashFragment"];
         MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
         c.pixelFormat = format;
@@ -151,7 +152,7 @@ static NSString *makeSplashPipes(MTLPixelFormat format) {
         c.writeMask = MTLColorWriteMaskAll & ~MTLColorWriteMaskAlpha;
         id<MTLRenderPipelineState> p = [gDevice newRenderPipelineStateWithDescriptor:d error:&err];
         if (!p) return err.localizedDescription;
-        (crown ? gCrownPipe : gDropPipe) = p;
+        (kind == 0 ? gDropPipe : kind == 1 ? gCrownPipe : gRingPipe) = p;
     }
     return nil;
 }
@@ -231,6 +232,24 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
 
 // Built with the classic API: M1 and M2 refuse Metal 4 structure builds, but their Metal 4 queue can trace these.
 // One structure per chunk section, so a change only rebuilds that section, plus a small instance structure over them.
+// The table without the column that only says where new corners were sent.
+static std::vector<int32_t> geometryOf(std::vector<int32_t> rows) {
+    for (size_t i = kSection - 1; i < rows.size(); i += kSection) rows[i] = -1;
+    return rows;
+}
+
+// Only light or colour changed: new quad data for the structures we have. False when they must be built again.
+static bool refreshMaterials() {
+    if (!gAccel || geometryOf(gPendingSections) != gBuiltSections) return false;
+    Timed timed{"cpu.refreshMaterials"};
+    // a new buffer: frames in flight still read the old one, and keep it alive
+    id<MTLBuffer> data = [gDevice newBufferWithBytes:gPendingQuads.data() length:gPendingQuads.size() * 4 options:MTLResourceStorageModeShared];
+    if (!data) return false;
+    gQuads = data;
+    gPendingVerts.clear();
+    return true;
+}
+
 static void buildScene(id<MTLCommandBuffer> cb) {
     Timed timed{"cpu.buildScene"};
     gPending = false;
@@ -361,10 +380,10 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     gSceneResident = [gDevice newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     for (id<MTLAllocation> a in used) [gSceneResident addAllocation:a];
     [gSceneResident addAllocation:accel];
-    [gSceneResident addAllocation:data];
     [gSceneResident commit];
     gAccel = accel;
     gQuads = data;
+    gBuiltSections = geometryOf(gPendingSections);
 }
 
 // Entities move every frame, so they get a small structure of their own that only sun rays look at.
@@ -565,7 +584,8 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     for (int i = 0; i < (int)gFluids[0]; i++) {
         const float *e = gFluids.data() + 8 + i * 20;
         float age = e[4], height = e[5], kind = e[6], drops = e[12];
-        bool crown = kind < 1.5f && drops > 0 && height > 0.12f && age < 3;
+        bool ring = gFluids[5] > 0.5f;  // the connected ring needs no drops
+        bool crown = kind < 1.5f && (ring ? gFluids[kind > 0.5f ? 7 : 6] > 0.5f && height > 0.03f : drops > 0 && height > 0.12f) && age < 4;
         // two flights of the highest drop are the longest anything lives; embers and steam take up to 4 s
         if (age > 4) drops = 0;
         if (drops > 0 || crown) draws.push_back({(NSUInteger)i, (NSUInteger)drops, crown});
@@ -584,8 +604,9 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     [r setArgumentTable:gTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
     for (Draw &d : draws)
         if (d.crown) {
-            [r setRenderPipelineState:gCrownPipe];
-            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 8 * 6 instanceCount:1 baseInstance:d.event];
+            bool ring = gFluids[5] > 0.5f;
+            [r setRenderPipelineState:ring ? gRingPipe : gCrownPipe];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(ring ? 96 * 16 : 64 * 8) * 6 instanceCount:1 baseInstance:d.event];
         }
     [r setRenderPipelineState:gDropPipe];
     for (Draw &d : draws)
@@ -987,6 +1008,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
         // With nothing to build there is nothing to submit there, and no hand-over between the queues to pay for.
         static bool placeholder = false;  // buildEntities has made its empty structure
+        if (gPending && refreshMaterials()) gPending = false;
         bool building = gPending || !gEntityVerts.empty() || !placeholder;
         id<MTLCommandBuffer> build = building ? [gQueue commandBuffer] : nil;
         if (gPending) buildScene(build);
@@ -1052,6 +1074,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [f.resident removeAllAllocations];
         for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
         [f.resident addAllocation:f.constants];
+        [f.resident addAllocation:gQuads];
         [f.resident commit];
         f.keep = @[ keep, gUsed, gAccel, gQuads, gSceneResident, upscale ? gScaler : (id)NSNull.null ];
 

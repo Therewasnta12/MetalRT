@@ -490,7 +490,7 @@ struct FluidEvent {
 // Mirrors Fluids.send
 struct Fluids {
     float4 info;  // events, bubble sizes, heat haze, lava deformation
-    float4 more;  // ripples
+    float4 more;  // ripples, splash style (0 droplets, 1 ring, 2 both), water splash on, lava splash on
     FluidEvent ev[16];
 };
 
@@ -2235,7 +2235,7 @@ struct Splash {
     float heat;            // melt temperature, or opacity of steam
     float3 n;
     float solid;           // share of the quad the drop itself fills; the rest is its glow
-    uint kind [[flat]];    // 0 water, 1 lava, 2 steam; +4 crown
+    uint kind [[flat]];    // 0 water, 1 lava, 2 steam; +4 crown, +8 ring
     uint ev [[flat]];
 };
 
@@ -2374,6 +2374,56 @@ vertex Splash crownVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f
     return o;
 }
 
+constant uint RING_AROUND = 96, RING_UP = 16;  // also in metalrt.mm
+
+// A point on the skin of the ring: s runs up the outer wall, over the rounded lip and down the inner one.
+static float3 ringPoint(constant FluidEvent& e, float angle, float s, float age) {
+    bool lava = e.a.z == 1;
+    float R = max(e.pos.w, 0.05), H = e.a.y * (lava ? 0.6 : 1.0), sd = e.a.w * 40;
+    float2 out = float2(cos(angle), sin(angle));
+    float wave = 1 + (lava ? 0.07 : 0.10) * sin(angle * 5 + sd) + 0.05 * sin(angle * 8 - sd * 2 + age * 3);
+    wave *= mix(1.0, 0.35 + 0.95 * saturate(0.5 + 0.5 * dot(out, e.b.xy)), e.b.z);  // a slanted hit lifts the far side
+    float high = 4 * age * (1 - age) * H * wave;
+    float up = max(sin(M_PI_F * s), 0.0), y = high * pow(up, 0.55);
+    float share = y / max(high, 1e-4);
+    // broad where it leaves the surface, thin at the lip, and slumping outwards as it falls
+    float thick = R * (lava ? 0.30 : 0.20) * mix(1.0, 0.38, share) * (1 + 0.8 * age);
+    float rad = R * (0.8 + 0.75 * sqrt(age)) + high * share * share * (lava ? 0.12 : 0.30) + thick * cos(M_PI_F * s);
+    float2 xz = out * rad + e.b.xy * e.b.z * y * 0.6;
+    return float3(xz.x, y, xz.y);
+}
+
+// The splash as one body of fluid. The pass has no depth buffer, so columns go from the far side round to the near one.
+vertex Splash ringVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(9)]],
+                         uint vid [[vertex_id]], uint which [[instance_id]]) {
+    constant FluidEvent& e = f.ev[which];
+    bool lava = e.a.z == 1;
+    float T = 2 * sqrt(2 * max(e.a.y * (lava ? 0.6 : 1.0), 0.05) / 9.81) * (lava ? 1.9 : 1.15), age = e.a.x / T;
+    Splash o = {};
+    o.at = float4(0, 0, 0, -1);
+    o.kind = (lava ? 1 : 0) + 8;
+    o.ev = which;
+    if (age >= 1) return o;
+    uint cell = vid / 6, corner = vid % 6, column = cell / RING_UP, row = cell % RING_UP;
+    uint2 step = uint2(corner == 1 || corner == 2 || corner == 4, corner == 2 || corner == 4 || corner == 5);
+    float2 away = e.pos.xz - u.camOff.xz;
+    float far = atan2(away.y, away.x), side = column & 1 ? -1 : 1;
+    float turn = float(column / 2 + step.x) / (RING_AROUND / 2) * M_PI_F, angle = far + side * turn;
+    // the wall facing the eye comes last: the inner one on the far half, the outer one on the near half
+    float s = float(row + step.y) / RING_UP;
+    if (column / 2 >= RING_AROUND / 4) s = 1 - s;
+    float3 p = ringPoint(e, angle, s, age);
+    float3 along = ringPoint(e, angle + 0.02, s, age) - ringPoint(e, angle - 0.02, s, age);
+    float3 over = ringPoint(e, angle, min(s + 0.02, 1.0), age) - ringPoint(e, angle, max(s - 0.02, 0.0), age);
+    float3 n = cross(over, along);
+    o.n = length_squared(n) > 1e-14 ? normalize(n) : float3(0, 1, 0);
+    o.rel = e.pos.xyz + p - u.camOff.xyz;
+    o.at = toTarget(u, o.rel);
+    o.uv = float2(angle, sin(M_PI_F * s));
+    o.heat = lava ? 1 - 0.5 * age - 0.2 * o.uv.y : age;
+    return o;
+}
+
 fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(9)]],
                                texture2d<float, access::sample> picture [[texture(0)]],
                                depth2d<float, access::read> depthTex [[texture(1)]]) {
@@ -2390,7 +2440,15 @@ fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[bu
     uint kind = in.kind & 3;
     float3 n;
     float alpha = 1, thick = 1;
-    if (in.kind & 4) {
+    if (in.kind & 8) {
+        n = normalize(in.n);
+        if (dot(n, look) > 0) discard_fragment();  // the skin turned away from the eye
+        float swirl = vnoise(float2(in.uv.x * 40, in.uv.y * 14 - e.a.x * 9), int2(512, 512), 0) - 0.5;
+        n = normalize(n + swirl * float3(0.18, 0.10, 0.18));
+        thick = 0.5 + swirl;
+        // melts into the surface at its foot, and away at the very end
+        alpha = smoothstep(0.0, 0.3, in.uv.y) * (kind == 1 ? 1 : 1 - smoothstep(0.85, 1.0, in.heat));
+    } else if (in.kind & 4) {
         n = normalize(in.n);
         if (dot(n, look) > 0) n = -n;
         float veins = vnoise(float2(in.uv.x * 512, in.uv.y * 60 - e.a.x * 90), int2(48, 40), 0);
@@ -2425,13 +2483,13 @@ fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[bu
     }
     // water: what is behind, bent, with the sky mirrored at the rim and the sun in the middle
     float2 bend = float2(dot(n, normalize(cross(look, float3(0, 1, 0)))), n.y) * 0.05 / (0.6 + dist * 0.15);
-    float3 through = picture.sample(sm, uv + bend).rgb * float3(0.93, 0.98, 1.0);
+    float3 through = picture.sample(sm, uv + bend).rgb * (in.kind & 8 ? float3(0.50, 0.78, 1.0) : float3(0.93, 0.98, 1.0));
     float fresnel = 0.04 + 0.96 * pow(1 - nv, 4.0);
     float3 up = reflect(look, n);
     float3 mirrored = mix(light * 0.45, light, saturate(up.y * 0.5 + 0.5));
     float spark = sunLum > 0 ? pow(saturate(dot(up, u.sunDir.xyz)), 90.0) * 1.5 * saturate(sunLum * 4) : 0;
     float through_ = pow(saturate(dot(look, u.sunDir.xyz)), 6.0) * sunLum * 0.5;  // lit from behind, spray flares up
-    float froth = in.kind & 4 ? 0.22 + 0.5 * smoothstep(0.45, 0.85, thick) : 0.38;
+    float froth = in.kind & 8 ? 0.10 + 0.45 * smoothstep(0.86, 1.0, in.uv.y) : in.kind & 4 ? 0.22 + 0.5 * smoothstep(0.45, 0.85, thick) : 0.38;
     float3 c = mix(mix(through, min(light * 1.05, 1.0), froth), mirrored, fresnel * 0.7) + spark + through_;
     return float4(min(c, 1.0) * alpha, alpha);
 }
