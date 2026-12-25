@@ -17,6 +17,8 @@ import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.level.dimension.DimensionType;
 import org.joml.Matrix4f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -247,6 +249,9 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         if (error != null) fail(error);
     }
 
+    private ClientLevel prevLevel;
+    private double[] prevSun = {0, 1, 0};
+
     private void fillUniforms(FrameContext ctx, ClientLevel level) {
         viewProj.set(ctx.projection()).mul(new Matrix4f().set(ctx.modelView()));
         uniforms.clear();
@@ -260,39 +265,22 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         put(prevViewProj);
 
         double camX = eyeX - mesher.originX, camY = eyeY - mesher.originY, camZ = eyeZ - mesher.originZ;
+        Sun sun = sun(level, ctx.partialTick());
+        // sleeping, /time or a portal: shadows from another sun must not be blended in
+        if (level != prevLevel || sun.x * prevSun[0] + sun.y * prevSun[1] + sun.z * prevSun[2] < 0.998) historyValid = false;
+        prevLevel = level;
+        prevSun = new double[] {sun.x, sun.y, sun.z};
+
         put((float) camX, (float) camY, (float) camZ, frameIndex++ & 0xffff);
         put((float) (prevCamera[0] - mesher.originX), (float) (prevCamera[1] - mesher.originY),
                 (float) (prevCamera[2] - mesher.originZ), historyValid ? 0 : 1);
 
-        boolean hasSky = level.dimensionType().hasSkyLight();
-        // Vanilla's sun curve, so shadows point away from the sun you can see (noon at 6000, rises in +X).
-        double day01 = ((level.getOverworldClockTime() / 24000.0 - 0.25) % 1 + 1) % 1;
-        double eased = 0.5 - Math.cos(day01 * Math.PI) / 2;
-        double angle = (day01 * 2 + eased) / 3 * Math.PI * 2;
-        double tilt = Math.toRadians(Config.get("sunAngle"));
-        double sx = -Math.sin(angle), sy = Math.cos(angle) * Math.cos(tilt), sz = Math.cos(angle) * Math.sin(tilt);
-        boolean night = sy < 0;
-        if (night) { // the moon sits opposite
-            sx = -sx;
-            sy = -sy;
-            sz = -sz;
-        }
-        float day = (float) Math.clamp(sy * 3, 0, 1) * (1 - 0.7f * level.getRainLevel(ctx.partialTick()));
-        float warm = (float) Math.clamp(1 - sy * 2.5, 0, 1);
-        put((float) sx, (float) sy, (float) sz, 0);
-        if (!hasSky) {
-            put(0, 0, 0, 0);
-            put(0.12f, 0.08f, 0.07f, Config.pct("sky"));
-        } else if (night) {
-            put(0.08f * day, 0.11f * day, 0.18f * day, 1);
-            put(0.03f, 0.05f, 0.10f, Config.pct("sky"));
-        } else {
-            put(1.0f * day, (0.95f - 0.35f * warm) * day, (0.88f - 0.6f * warm) * day, 1);
-            put(0.45f * day + 0.03f, 0.62f * day + 0.05f, 0.95f * day + 0.10f, Config.pct("sky"));
-        }
+        put((float) sun.x, (float) sun.y, (float) sun.z, sun.night ? 1 : 0);
+        put(sun.r, sun.g, sun.b, sun.present ? 1 : 0);
+        put(sun.skyR, sun.skyG, sun.skyB, Config.pct("sky"));
 
         put(Config.get("lightBounces"), Config.get("rays"), Config.get("aoRadius"), Config.pct("ao"));
-        put(Config.pct("gi") * 0.7f, Config.get("shadows"), Config.pct("sunSoftness"), Config.pct("shadowStrength"));
+        put(Config.pct("gi") * 0.7f, Config.get("shadows"), Config.pct("sunSize"), Config.pct("shadowStrength"));
         put(Config.get("reflections"), Config.pct("reflStrength"), Config.get("pbr"),
                 Config.on("bloom") ? Config.pct("bloomStrength") : 0);
         put(Config.pct("bloomThreshold"), Config.pct("exposure"), Config.pct("saturation"), Config.get("tonemap"));
@@ -303,7 +291,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         put(Math.floorMod(mesher.originX, 512), Math.floorMod(mesher.originZ, 512),
                 (System.currentTimeMillis() % 3_600_000) / 1000f, Math.min(mesher.reach, 128));
         put(Config.pct("waves"), Config.pct("caustics"), Config.pct("godrays"), Config.pct("sss"));
-        put(Config.pct("emissiveBloom"), Config.pct("waveHeight"), 0, 0);
+        put(Config.pct("emissiveBloom"), Config.pct("waveHeight"),
+                new int[] {1, 4, 8}[Config.get("shadowQuality")], 0);
         putWater(level, eyeX, eyeZ);
         // the same matrix without this frame's jitter, for motion vectors
         cleanViewProj.translation(-jitterX, -jitterY, 0).mul(viewProj);
@@ -319,6 +308,54 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         prevCamera[1] = eyeY;
         prevCamera[2] = eyeZ;
         historyValid = true;
+    }
+
+    /** The light in the sky: sun or moon direction and colour, and what rays that escape the world see. */
+    private record Sun(double x, double y, double z, boolean night, boolean present, float r, float g, float b,
+                       float skyR, float skyG, float skyB) {
+    }
+
+    private Sun sun(ClientLevel level, float partialTick) {
+        var probe = Minecraft.getInstance().gameRenderer.mainCamera().attributeProbe();
+        var type = level.dimensionType();
+        // Nether and End have no sun or moon: escaping rays see their fog colour
+        if (!type.hasSkyLight() || type.skybox() != DimensionType.Skybox.OVERWORLD) {
+            var fog = probe.getValue(EnvironmentAttributes.FOG_COLOR, partialTick);
+            return new Sun(0, 1, 0, false, false, 0, 0, 0, fog.x(), fog.y(), fog.z());
+        }
+        // the angles vanilla draws the sun and moon with: -sin is east (+X), cos is up
+        double sunAt = Math.toRadians(probe.getValue(EnvironmentAttributes.SUN_ANGLE, partialTick));
+        boolean night = Math.cos(sunAt) <= 0;
+        double angle = night ? Math.toRadians(probe.getValue(EnvironmentAttributes.MOON_ANGLE, partialTick)) : sunAt;
+        boolean dynamic = Config.on("dynamicSun");
+        if (!dynamic) angle = 0;
+        double tilt = Math.toRadians(Config.get("sunAngle"));
+        double x = -Math.sin(angle), y = Math.cos(angle) * Math.cos(tilt), z = Math.cos(angle) * Math.sin(tilt);
+
+        double up = Math.max(y, 0);
+        double clear = (1 - 0.7 * level.getRainLevel(partialTick)) * (1 - 0.6 * level.getThunderLevel(partialTick));
+        // nothing at the horizon, so the hand-over from sun to moon has no jump
+        double rise = Math.clamp(up / 0.12, 0, 1);
+        float r, g, b;
+        if (night) {
+            int phase = probe.getValue(EnvironmentAttributes.MOON_PHASE, partialTick).index();
+            double lit = Math.abs(4 - phase) / 4.0;  // 1 full, 0 new
+            double i = rise * clear * (0.25 + 0.75 * lit) * Config.pct("moonLight");
+            r = (float) (0.08 * i);
+            g = (float) (0.11 * i);
+            b = (float) (0.18 * i);
+        } else {
+            // the longer the path through the air, the more blue and green are lost: orange near the horizon
+            double air = 1 / (up + 0.06) - 1 / 1.06;
+            double i = rise * clear * Config.pct("sunLight");
+            r = (float) (Math.exp(-0.03 * air) * i);
+            g = (float) (0.95 * Math.exp(-0.08 * air) * i);
+            b = (float) (0.88 * Math.exp(-0.16 * air) * i);
+        }
+        var sky = probe.getValue(EnvironmentAttributes.SKY_COLOR, partialTick);
+        // a floor of night glow, or escaping rays see pure black
+        return new Sun(x, y, z, night, true, r, g, b,
+                Math.max(sky.x(), 0.03f), Math.max(sky.y(), 0.05f), Math.max(sky.z(), 0.10f));
     }
 
     /** The water simulation grid follows the camera in whole cells; swimmers and boats push on it. */

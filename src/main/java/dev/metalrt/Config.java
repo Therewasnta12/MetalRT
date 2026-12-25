@@ -69,7 +69,12 @@ final class Config {
         section = "Shadows";
         choice("shadows", "Sun shadows", 2, "Shadow map is faster, ray traced is sharper.", "Off", "Shadow map", "Ray traced");
         slider("shadowStrength", "Shadow strength", 0, 100, 45, "%", "");
-        slider("sunSoftness", "Soft sun shadows", 0, 100, 50, "%", "0 is razor sharp.");
+        toggle("dynamicSun", "Time-of-day shadows", true, "Off keeps the sun or moon overhead.");
+        choice("shadowQuality", "Shadow quality", 1, "Rays across the sun's disc for soft edges (ray traced mode).",
+                "Low", "Medium", "High");
+        slider("sunSize", "Shadow softness", 0, 1000, 100, "%", "100% is the real sun's apparent size. 0 is razor sharp.");
+        slider("sunLight", "Sunlight intensity", 0, 300, 100, "%", "");
+        slider("moonLight", "Moonlight intensity", 0, 300, 100, "%", "");
         choice("shadowRes", "Shadow map size", 1, "Only used by the shadow map mode.", "1024", "2048", "4096");
         slider("sunAngle", "Sun path tilt", 0, 60, 10, " deg", "0 is the vanilla east to west path.");
 
