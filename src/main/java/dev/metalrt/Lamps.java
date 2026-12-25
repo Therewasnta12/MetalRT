@@ -67,6 +67,11 @@ final class Lamps {
                     strength, rgb, 1);
             count++;
         }
+        for (float[] g : Fluids.glows()) {
+            if (count >= limit) break;
+            put(g[0] - originX, g[1] - originY, g[2] - originZ, g[3], 0xFF7018, 1);
+            count++;
+        }
         // then the block sources that reach nearest the camera
         List<float[]> near = new ArrayList<>(blocks);
         near.sort(Comparator.comparingDouble(l -> Math.sqrt((l[0] - eyeX) * (l[0] - eyeX)
