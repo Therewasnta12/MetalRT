@@ -509,8 +509,8 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
 
     outLight.write(float4(finite(gi), ao), id);
     outRefl.write(float4(0, 0, 0, sun), id);
-    // the normal's length tags the material: 2 water, 3 metal, 4 glowing
-    float tag = water ? 2 : surf.hit && surf.emit > 0 ? 4 : surf.hit && metal > 0.5 && u.p2.x > 0.5 && u.p2.z > 0.5 ? 3 : 1;
+    // the normal's length tags the material: 1.25 ice, 2 water, 3 metal, 4 glowing
+    float tag = water ? 2 : surf.hit && surf.emit > 0 ? 4 : surf.hit && metal > 0.5 && u.p2.x > 0.5 && u.p2.z > 0.5 ? 3 : surf.hit && surf.ice ? 1.25 : 1;
     outGeom.write(float4(n * tag, dist), id);
     outMat.write(float4(albedo, shiny ? rough : 1.0), id);
 }
@@ -1037,7 +1037,9 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             around += luma(scene.read(uint2(clamp(int2(id) + step, int2(0), int2(out.get_width(), out.get_height()) - 1))).rgb);
         }
         float detail = clamp(luma(src.rgb) / max(around / 4, 0.02), 0.8, 1.2);
-        float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(0.04);
+        bool isIce = !waterPx && tag > 1.15 && tag < 1.4;
+        // ice mirrors more than the real 2% on purpose: bright as it is, a physical reflection barely shows
+        float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(isIce ? 0.25 : 0.04);
         float3 E = envBRDF(f0, rough, nv);
         // the setting scales what is reflected, never past returning all the light, and keeps the hue
         // below 100% a metal's strength is its mix weight alone, or it would be dimmed twice
