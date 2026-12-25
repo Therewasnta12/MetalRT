@@ -97,13 +97,13 @@ static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl
 static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3
 static int gIdx = 0;
 // sky and camera effects; the ones that are switched off are not allocated
-static id<MTLTexture> gTrans, gMulti, gSkyView, gSkyMap, gNoise, gWeather, gSkyOut, gCloud[2], gCloudDist[2], gCloudShade, gFog[2];
+static id<MTLTexture> gTrans, gMulti, gSkyView, gSkyMap, gNoise, gWeather, gSkyOut, gCloud[2], gCloudDist[2], gCloudShade, gFog[2], gRoof;
 static id<MTLTexture> gPlain;  // bound where a disabled effect's texture would be
 static int gCloudIdx = 0;
 static bool gDepthFresh = false;
 static std::atomic<float> gSkyMs{0};
 // floats in the shader's Cine struct, and where its members start
-enum { K_CAM = 32, K_MOVED = 36, K_LIGHT = 48, K_SKY = 52, K_CLOUD = 56, K_QUALITY = 60, K_FOG = 76, K_LENS = 84, K_FILM = 88, K_GRADE = 92, CINE = 96 };
+enum { K_CAM = 32, K_MOVED = 36, K_LIGHT = 48, K_SKY = 52, K_CLOUD = 56, K_QUALITY = 60, K_FOG = 76, K_LENS = 84, K_FILM = 88, K_GRADE = 92, K_SURF = 96, K_FALL = 100, CINE = 140 };
 static const NSUInteger CINE_AT = 2048;  // offset in a frame's constants
 
 static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
@@ -139,7 +139,7 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
     table.maxBufferBindCount = 9;
-    table.maxTextureBindCount = 16;
+    table.maxTextureBindCount = 17;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
@@ -699,6 +699,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         else if (!gFog[0] || gFog[0].width != fw || gFog[0].height != fh)
             for (int i = 0; i < 2; i++) gFog[i] = makeTexture(MTLPixelFormatRGBA16Float, fw, fh);
 
+        bool falls = k[K_FALL] > 0 || k[K_FALL + 1] > 0, roofed = falls || k[K_SURF] > 0 || k[K_SURF + 1] > 0, roofNew = roofed && !gRoof;
+        if (!roofed) gRoof = nil;
+        else if (roofNew) gRoof = makeTexture(MTLPixelFormatRGBA32Float, 128, 128);
+
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
         id<MTLCommandBuffer> build = [gQueue commandBuffer];
         if (gPending) buildScene(build);
@@ -747,7 +751,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [keep addObjectsFromArray:@[ gMotion[0], gMotion[1], gWorld[0], gWorld[1], gTaa[0], gTaa[1], gInterp ]];
         id<MTLTexture> skyMap = sky ? gSkyMap : gPlain, skyView = sky ? gSkyView : gPlain, shade = gCloudShade ?: gPlain;
         id<MTLTexture> cloud = gCloud[gCloudIdx] ?: gPlain, cloudDist = gCloudDist[gCloudIdx] ?: gPlain;
-        [keep addObjectsFromArray:@[ gFinal, gPlain, skyMap, skyView, shade, cloud, cloudDist ]];
+        id<MTLTexture> roof = gRoof ?: gPlain;
+        [keep addObjectsFromArray:@[ gFinal, gPlain, roof, skyMap, skyView, shade, cloud, cloudDist ]];
         if (fog) [keep addObjectsFromArray:@[ gFog[0], gFog[1] ]];
         [f.resident removeAllAllocations];
         for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
@@ -776,9 +781,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         stamp(enc, f, "copy.in");
         run(enc, f, @"waveKernel", gWave[0], @[ gWave[old], gWave[cur], gField ]);
         run(enc, f, @"resolveKernel", gField, @[]);  // one thread per cell of the light cache
+        if (roofed) run(enc, f, @"roofKernel", gRoof, @[ gRoof ], roofNew ? 1 : 0);
         if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
         run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField,
-            gCount[old], gGeom[old], skyMap ]);
+            gCount[old], gGeom[old], skyMap, roof ]);
         run(enc, f, @"temporalKernel", gMat,
             @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur], gCount[old], gCount[cur] ]);
 
@@ -791,7 +797,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             r = orf;
         }
         run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],
-            gGeom[cur], gMat, gWorld[old], gSpec[old], gSpecGeom[old], skyMap ]);
+            gGeom[cur], gMat, gWorld[old], gSpec[old], gSpecGeom[old], skyMap, roof ]);
         bool smoothRefl = reflDenoise && u[76] > 0.5f;  // p2.x: reflections on
         if (smoothRefl) run(enc, f, @"reflectTemporalKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
         id<MTLTexture> spec = smoothRefl ? gSpec[cur] : gSpec[2];  // stays unfiltered as next frame's history
@@ -807,10 +813,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         }
         if (fog) run(enc, f, @"fogKernel", gFog[cur], @[ gDepth, gFog[old], gFog[cur], skyMap, shade ]);
         run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur],
-            fog ? gFog[cur] : gPlain, shade, cloud, cloudDist, skyView ]);
+            fog ? gFog[cur] : gPlain, shade, cloud, cloudDist, skyView, roof ]);
         // TAA and interpolation both follow the same motion vectors
         bool moving = aa == 2 || motion || k[K_LENS + 2] > 0;
-        id<MTLTexture> smooth = camera ? gFinal : gWorld[cur];  // interpolation needs the finished picture in gWorld
+        id<MTLTexture> smooth = camera || falls ? gFinal : gWorld[cur];  // interpolation needs the finished picture in gWorld
         bool usable = moving && !fresh && u[INFO] < 0.5f;
         bool debugInterp = (int)u[DEBUG_VIEW] == 7;
         if (moving) run(enc, f, @"motionKernel", gMotion[cur], @[ gDepth, gGeom[cur], gMotion[cur] ]);
@@ -820,7 +826,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             copy(enc, @[ gOut ], @[ smooth ]);
             stamp(enc, f, "copy.aa");
         }
-        if (camera) run(enc, f, @"cameraKernel", gOut, @[ gFinal, gDepth, gMotion[cur], gWorld[cur] ]);
+        // after anti-aliasing, whose history would smear anything this fast
+        if (falls) run(enc, f, @"precipKernel", gFinal, @[ gFinal, gDepth, camera ? gOut : gWorld[cur], roof, skyMap ]);
+        if (camera) run(enc, f, @"cameraKernel", gOut, @[ falls ? gOut : gFinal, gDepth, gMotion[cur], gWorld[cur] ]);
         gDepthFresh = true;
         if (motion && debugInterp && usable) {  // debug view: show the in-between frame instead
             run(enc, f, @"interpKernel", gOut, @[ gWorld[cur], gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ]);

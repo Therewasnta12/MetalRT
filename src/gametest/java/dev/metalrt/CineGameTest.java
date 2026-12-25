@@ -10,7 +10,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Sky, weather and camera effects. METALRT_CINE=scenes, toggles, close or time ./gradlew runClientGameTest. */
+/** Sky, weather and camera effects. METALRT_CINE=weather, scenes, toggles, close or time ./gradlew runClientGameTest. */
 public class CineGameTest implements FabricClientGameTest {
     /** Setting, the value that switches it, and what must be on for it to show; the picture has to change. */
     private static final String[] TOGGLES = { "atmosphere=0", "clouds=0", "sunGlow=0", "aerial=0", "fog=0", "fogShafts=0", "skyLight=0",
@@ -32,6 +32,10 @@ public class CineGameTest implements FabricClientGameTest {
         try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false)
                 .adjustSettings(s -> s.setSeed("8675309")).create()) {
             var server = world.getServer();
+            if (mode.equals("weather")) {
+                weather(context, server);
+                return;
+            }
             run(server, "gamemode spectator @a", "gamerule minecraft:advance_time false", "gamerule minecraft:advance_weather false",
                     "weather clear", "time set 6000", "tp @a 0 110 0 0 25");
             context.waitTicks(150);
@@ -51,6 +55,97 @@ public class CineGameTest implements FabricClientGameTest {
         }
     }
 
+    /** Every weather in a yard with a roof, a wall, a pool and lamps; then what each switch saves, and Emergency mode. */
+    private static void weather(ClientGameTestContext context, TestServerContext server) {
+        run(server, "gamemode spectator @a", "gamerule minecraft:advance_time false", "gamerule minecraft:advance_weather false", "weather clear",
+                "time set 4000", "tp @a 0 110 0 0 10");
+        context.waitTicks(60);
+        run(server, "fill -24 119 -4 24 119 40 minecraft:grass_block", "fill -3 119 0 3 119 40 minecraft:smooth_stone", "fill 5 119 4 14 119 10 minecraft:water",
+                "fill 5 118 4 14 118 10 minecraft:sand", "fill -14 119 6 -6 119 14 minecraft:oak_planks", "fill -14 123 6 -6 123 14 minecraft:spruce_planks",
+                "fill -14 120 14 -6 122 14 minecraft:white_concrete", "fill -14 120 6 -14 122 6 minecraft:oak_log", "fill -6 120 6 -6 122 6 minecraft:oak_log",
+                "setblock -10 122 13 minecraft:glowstone", "fill 8 120 16 9 124 17 minecraft:oak_log", "fill 6 123 14 11 126 19 minecraft:oak_leaves[persistent=true]",
+                "fill -2 120 24 2 123 24 minecraft:bricks", "fill 5 120 24 8 122 24 minecraft:iron_block", "fill -20 120 2 -16 120 5 minecraft:short_grass",
+                "tp @a 0 124 -6 0 16");
+        context.waitTicks(240);
+        Weather.instant = true;
+        String[] names = Config.SETTINGS.stream().filter(s -> s.key().equals("weather")).findFirst().orElseThrow().names();
+        for (int i = 1; i < names.length; i++) {
+            Config.set("weather", i);
+            context.waitTicks(45);
+            context.runOnClient(mc -> Native.profile());
+            context.waitTicks(25);
+            context.takeScreenshot("w" + names[i].replace(' ', '-'));
+            String name = names[i];
+            context.runOnClient(mc -> MetalRT.LOG.info("CINE weather [{}] {}", name, Native.profile().replace('\n', ' ')));
+            check(!MetalRT.hasFailed());
+        }
+        Config.set("weather", 6);
+        context.waitTicks(30);
+        context.runOnClient(mc -> {
+            MetalRT.weather().strike = mc.player.position().add(-12, -4, 40);
+            MetalRT.weather().flash = 1;
+        });
+        context.waitTicks(1);
+        context.takeScreenshot("w-lightning");
+        run(server, "time set 14500");
+        context.waitTicks(40);
+        context.takeScreenshot("w-night-rain");
+        context.runOnClient(mc -> {
+            MetalRT.weather().strike = mc.player.position().add(-12, -4, 40);
+            MetalRT.weather().flash = 1;
+        });
+        context.waitTicks(1);
+        context.takeScreenshot("w-night-lightning");
+        run(server, "time set 12300");
+        Config.set("weather", 7);
+        context.waitTicks(50);
+        context.takeScreenshot("w-snow-sunset");
+
+        // a switch must stop the work, not hide it
+        Config.set("weather", 5);
+        for (String off : new String[] { "rain=0 wet=0", "clouds=0 cloudShadows=0", "cloudShadows=0", "fog=0", "emergency=1" }) {
+            java.util.Map<String, Integer> was = new java.util.HashMap<>();
+            for (String c : off.split(" ")) was.put(c.split("=")[0], Config.chosen(c.split("=")[0]));
+            apply(off);
+            context.waitTicks(20);
+            context.runOnClient(mc -> Native.profile());
+            context.waitTicks(20);
+            String ran = context.computeOnClient(mc -> Native.profile());
+            MetalRT.LOG.info("CINE off [{}] {}", off, ran.replace('\n', ' '));
+            if (Native.PROFILE) for (String kernel : switch (off) {
+                case "rain=0 wet=0" -> new String[] { "precipKernel", "roofKernel" };
+                case "clouds=0 cloudShadows=0" -> new String[] { "cloudKernel", "cloudShadowKernel" };
+                case "cloudShadows=0" -> new String[] { "cloudShadowKernel" };
+                case "fog=0" -> new String[] { "fogKernel" };
+                default -> new String[] { "precipKernel", "roofKernel", "cloudKernel", "cloudShadowKernel", "fogKernel", "skyKernel", "skyMapKernel", "skyViewKernel" };
+            }) if (ran.contains(kernel)) throw new AssertionError(kernel + " still runs with " + off);
+            if (off.startsWith("emergency")) context.takeScreenshot("w-emergency");
+            was.forEach(Config::set);
+        }
+
+        // gradual: snow builds up while it falls, then melts
+        Weather.instant = false;
+        Config.set("weather", 9);
+        context.waitTicks(200);
+        float some = MetalRT.weather().snowCover;
+        context.takeScreenshot("w-snow-building");
+        context.waitTicks(60);
+        check(some > 0 && some < 1 && MetalRT.weather().snowCover > some);
+        // a chosen weather must not reach the world itself, and the clock must
+        check(!server.computeOnServer(s -> s.overworld().isRaining()));
+        Config.set("weather", 0);
+        Config.set("dayLength", 5);
+        run(server, "gamerule minecraft:advance_time true");
+        context.waitTicks(10);
+        long before = server.computeOnServer(s -> s.overworld().getOverworldClockTime());
+        context.waitTicks(40);
+        long passed = server.computeOnServer(s -> s.overworld().getOverworldClockTime()) - before;
+        MetalRT.LOG.info("CINE clock: {} in 40 ticks, melting from {}", passed, MetalRT.weather().snowCover);
+        check(passed > 130 && passed < 200);
+        Config.set("dayLength", 20);
+        context.waitTicks(5);
+    }
+
     private static void scenes(ClientGameTestContext context, TestServerContext server) {
         look(server, 0, 12);
         shot(context, server, "noon", 6000);
@@ -68,6 +163,13 @@ public class CineGameTest implements FabricClientGameTest {
         context.waitTicks(150);
         shot(context, server, "rain", 6000);
         run(server, "weather clear");
+        Weather.instant = true;
+        Config.set("weather", 11);
+        shot(context, server, "mist", 500);
+        Config.set("weather", 10);
+        shot(context, server, "fog", 500);
+        Config.set("weather", 0);
+        Weather.instant = false;
         context.waitTicks(150);
         run(server, "execute as @a at @s run tp @s ~ 420 ~ 90 25");
         context.waitTicks(100);
@@ -183,7 +285,7 @@ public class CineGameTest implements FabricClientGameTest {
     }
 
     private static void check(boolean ok) {
-        if (!ok) throw new AssertionError("settings");
+        if (!ok) throw new AssertionError("check failed");
     }
 
     private static void shot(ClientGameTestContext context, TestServerContext server, String name, int time) {

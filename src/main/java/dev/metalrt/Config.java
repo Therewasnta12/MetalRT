@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Every setting is an int; the table below drives the file, the screen and the shader values. */
 final class Config {
@@ -29,7 +30,10 @@ final class Config {
     private static final List<Map<String, Integer>> PRESETS = new ArrayList<>();
     /** What automatic quality may lower, and how far at its strongest. It never touches anything else. */
     private static final Map<String, Integer> FLOORS = Map.of("cloudQuality", 0, "fogQuality", 0, "rays", 1,
-            "lightBounces", 1, "shadowQuality", 0);
+            "lightBounces", 1, "shadowQuality", 0, "precipQuality", 0);
+    /** Switched off as one by Emergency mode, whatever the player or a preset chose. */
+    private static final Set<String> EMERGENCY = Set.of("atmosphere", "skyLight", "aerial", "clouds", "cloudShadows", "cloudAnim", "sunMoon",
+            "stars", "fog", "fogShafts", "rain", "snow", "snowCover", "wet", "lightning", "windFx");
     /** 0 leaves everything as chosen, 1 is the cheapest automatic quality goes. */
     static float relief;
     private static String section;
@@ -54,8 +58,9 @@ final class Config {
     static {
         section = "General";
         toggle("enabled", "Ray tracing", true, "Master switch.");
+        toggle("emergency", "Emergency mode", false, "Stops all sky, cloud, fog and weather work on the GPU. Minecraft's own show instead.");
         choice("preset", "Preset", 0, "Your own settings are kept: choose Custom to get them back.",
-                "Custom", "Performance", "Balanced", "High", "Cinematic");
+                "Custom", "Low", "Medium", "High", "Ultra");
         toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
         slider("targetFps", "Frame rate to hold", 30, 120, 60, " fps", "Used by Automatic quality.");
         choice("renderScale", "Ray resolution", 2, "Quarter is about 3x faster than Half; reflections are softer.", "Full", "Half", "Quarter");
@@ -73,16 +78,32 @@ final class Config {
         slider("haze", "Haze in the air", 0, 300, 100, "%", "Dust and moisture. More makes sunsets softer and warmer.");
         slider("skyBright", "Sky brightness", 50, 200, 100, "%", "");
         toggle("sunGlow", "Sun and moon glow", true, "");
-        toggle("stars", "Moon and stars", true, "");
+        toggle("sunMoon", "Sun and moon", true, "The discs in the sky; their light stays.");
+        toggle("stars", "Stars", true, "");
         toggle("skyLight", "Sky lights the world", true, "Bounce light takes its colour from the sky. Needs Realistic sky.");
-        toggle("aerial", "Atmospheric distance", true, "Far land fades into the colour of the air.");
+        toggle("aerial", "Distance fog", true, "Far land fades into the colour of the air, more so in rain, snow and fog.");
         slider("aerialStrength", "Distance haze", 0, 300, 100, "%", "");
 
+        section = "Weather";
+        choice("weather", "Weather", 0, "Auto follows the world. Others only change what you see and hear.", "Auto", "Clear", "Partly cloudy", "Overcast",
+                "Light rain", "Heavy rain", "Thunderstorm", "Light snow", "Heavy snow", "Blizzard", "Fog", "Mist");
+        slider("weatherIntensity", "Rain and snow amount", 10, 200, 100, "%", "");
+        toggle("rain", "Rain", true, "Streaks, splashes and ripples.");
+        toggle("snow", "Snowfall", true, "");
+        toggle("snowCover", "Snow settles", true, "Snow builds up on open ground and melts. Only for the eye: no blocks change.");
+        toggle("wet", "Wet surfaces", true, "Rain darkens the ground and leaves puddles, which dry slowly.");
+        toggle("lightning", "Lightning lights the world", true, "Follows Minecraft's Hide Lightning Flashes.");
+        toggle("windFx", "Wind", true, "One wind moves clouds, rain, snow and fog.");
+        slider("windStrength", "Wind strength", 0, 300, 100, "%", "");
+        choice("precipQuality", "Rain and snow quality", 1, "How far away drops and flakes are drawn.", "Low", "Medium", "High", "Ultra");
+        slider("dayLength", "Day length", 5, 120, 20, " min", "Single player: changes the world's real clock. 20 is Minecraft's.");
+
         section = "Clouds";
+        toggle("cloudAnim", "Moving clouds", true, "Off holds them still.");
         toggle("clouds", "Volumetric clouds", true, "Needs Realistic sky. Off removes them from the sky altogether.");
         choice("cloudQuality", "Cloud quality", 1, "Steps through each cloud.", "Low", "Medium", "High", "Ultra");
         choice("cloudRes", "Cloud resolution", 0, "Half is sharper and costs about four times as much.", "Quarter", "Half");
-        slider("cloudCover", "Cloud cover", 5, 100, 45, "%", "Rain always brings more.");
+        slider("cloudCover", "Cloud cover", 5, 100, 45, "%", "Around this much; the weather decides.");
         slider("cloudHeight", "Cloud height", 128, 500, 210, " blocks", "");
         slider("cloudDepth", "Cloud thickness", 40, 300, 150, " blocks", "");
         slider("cloudSpeed", "Cloud speed", 0, 500, 100, "%", "");
@@ -132,7 +153,6 @@ final class Config {
         toggle("water", "Water reflections", true, "Needs Reflections.");
         toggle("glassRefl", "Glass reflections", true, "Needs PBR materials.");
         toggle("reflDenoise", "Reflection denoising", true, "Off shows raw reflection rays.");
-        toggle("wet", "Wet ground in rain", true, "Puddles and sheen under the open sky.");
         toggle("pbr", "PBR materials", true, "Roughness and metalness guessed per block; vanilla has no PBR textures.");
         toggle("pbrPack", "PBR texture pack", false, "New textures and stronger materials for shiny and glowing blocks.");
         slider("reflStrength", "Reflection strength", 0, 300, 100, "%", "100% is physically correct.");
@@ -198,13 +218,13 @@ final class Config {
         PRESETS.add(Map.of());
         String off = "dof=0 motionBlur=0 grain=0 fringe=0 grading=0 ";
         PRESETS.add(preset("renderScale=2 rays=1 lightBounces=1 shadowQuality=0 reflQuality=0 denoise=2 atmosphere=1 skyLight=1 aerial=1 "
-                + "clouds=1 cloudQuality=0 cloudRes=0 cloudShadows=0 fog=0 fogShafts=0 wet=1 vignette=0 tonemap=1 flare=0 " + off));
+                + "clouds=1 cloudQuality=0 cloudRes=0 cloudShadows=0 fog=0 fogShafts=0 precipQuality=0 wet=1 vignette=0 tonemap=1 flare=0 " + off));
         PRESETS.add(preset("renderScale=2 rays=1 lightBounces=1 shadowQuality=1 reflQuality=1 denoise=3 atmosphere=1 skyLight=1 aerial=1 "
-                + "clouds=1 cloudQuality=1 cloudRes=0 cloudShadows=1 fog=1 fogQuality=0 fogShafts=1 wet=1 vignette=0 tonemap=1 flare=0 " + off));
+                + "clouds=1 cloudQuality=1 cloudRes=0 cloudShadows=1 fog=1 fogQuality=0 fogShafts=1 precipQuality=1 wet=1 vignette=0 tonemap=1 flare=0 " + off));
         PRESETS.add(preset("distance=5 renderScale=2 rays=2 lightBounces=2 shadowQuality=1 reflQuality=1 denoise=4 atmosphere=1 skyLight=1 aerial=1 "
-                + "clouds=1 cloudQuality=2 cloudRes=0 cloudShadows=1 fog=1 fogQuality=1 fogShafts=1 wet=1 vignette=10 tonemap=1 flare=0 " + off));
+                + "clouds=1 cloudQuality=2 cloudRes=0 cloudShadows=1 fog=1 fogQuality=1 fogShafts=1 precipQuality=2 wet=1 vignette=10 tonemap=1 flare=0 " + off));
         PRESETS.add(preset("distance=8 renderScale=1 rays=2 lightBounces=3 shadowQuality=2 reflQuality=1 denoise=4 atmosphere=1 skyLight=1 aerial=1 "
-                + "clouds=1 cloudQuality=3 cloudRes=1 cloudShadows=1 fog=1 fogQuality=2 fogShafts=1 wet=1 vignette=20 tonemap=2 flare=1 "
+                + "clouds=1 cloudQuality=3 cloudRes=1 cloudShadows=1 fog=1 fogQuality=2 fogShafts=1 precipQuality=3 wet=1 vignette=20 tonemap=2 flare=1 "
                 + "dof=0 motionBlur=0 grain=8 fringe=8 grading=1 temperature=6 shadowsLift=6"));
     }
 
@@ -224,6 +244,7 @@ final class Config {
 
     /** The value to render with: the chosen one, or less while automatic quality is easing the load. */
     static int get(String key) {
+        if (EMERGENCY.contains(key) && VALUES.get("emergency") != 0) return 0;
         int v = chosen(key);
         Integer floor = relief > 0 ? FLOORS.get(key) : null;
         return floor == null || v <= floor ? v : Math.round(v + (floor - v) * relief);
@@ -273,7 +294,7 @@ final class Config {
         }
         // an older file knows nothing of the newer settings: those start at what suits this machine
         Map<String, Integer> suited = PRESETS.get(preset);
-        for (String key : List.of("clouds", "cloudQuality", "cloudShadows", "fog", "fogQuality", "fogShafts")) VALUES.put(key, suited.get(key));
+        for (String key : List.of("clouds", "cloudQuality", "cloudShadows", "fog", "fogQuality", "fogShafts", "precipQuality")) VALUES.put(key, suited.get(key));
         try {
             JsonObject json = new Gson().fromJson(Files.readString(file()), JsonObject.class);
             for (Setting s : SETTINGS) {

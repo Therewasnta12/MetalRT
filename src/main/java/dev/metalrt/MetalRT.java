@@ -1,5 +1,6 @@
 package dev.metalrt;
 
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
 import net.fabricmc.fabric.api.resource.v1.pack.PackActivationType;
 import net.fabricmc.loader.api.FabricLoader;
@@ -85,6 +86,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             lines.addToGroup(group, mesher.sections + " sections, " + mesher.quads() + " quads, "
                     + Math.round(mesher.reach / 16) + " chunk reach");
         });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> cine.weather.restoreClock(server));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             // shown with F3 without hunting for it in the debug options
             if (mc.debugEntries.getStatus(f3) == DebugScreenEntryStatus.NEVER && Config.on("f3")) {
@@ -165,6 +167,11 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         return instance != null && instance.cine.sky && instance.isActive();
     }
 
+    /** True while we draw rain and snow, so the old curtains are not drawn. */
+    public static boolean ownsWeather() {
+        return instance != null && instance.isActive() && instance.mesher.hasScene && instance.cine.falling;
+    }
+
     private static float halton(int i, int base) {
         float f = 1, r = 0;
         for (; i > 0; i /= base) {
@@ -237,6 +244,10 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     public static void sectionChanged(int x, int y, int z) {
         if (instance != null) instance.mesher.changed(x, y, z);
+    }
+
+    static Weather weather() {
+        return instance.cine.weather;
     }
 
     static boolean hasFailed() {
@@ -376,7 +387,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 probe.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, ctx.partialTick()));
         put(probe.getValue(EnvironmentAttributes.BLOCK_LIGHT_TINT, ctx.partialTick()), 1);
         put(probe.getValue(EnvironmentAttributes.AMBIENT_LIGHT_COLOR, ctx.partialTick()), 1);
-        put(cine.wet, Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
+        put(0, Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
         prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);
@@ -412,7 +423,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             y = Math.cos(tilt);
             z = Math.sin(tilt);
         }
-        double clear = (1 - 0.7 * level.getRainLevel(partialTick)) * (1 - 0.6 * level.getThunderLevel(partialTick));
+        double clear = (1 - 0.8 * cine.weather.dull) * (1 - 0.5 * cine.weather.storm);
         // nothing at the horizon, so the hand-over from sun to moon has no jump
         double rise = Math.clamp(up / 0.05, 0, 1);
         float r, g, b;

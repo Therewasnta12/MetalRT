@@ -14,7 +14,9 @@ const int W = 480, H = 270, COLUMNS = 3;
 
 struct Cine {  // mirrors rt.metal
     float inv[16], prev[16], cam[4], moved[4], sun[4], moon[4], light[4], sky[4], cloud[4], quality[4], wind[4], weather[4],
-        night[4], fog[4], haze[4], lens[4], film[4], grade[4];
+        night[4], fog[4], haze[4], lens[4], film[4], grade[4],
+        surf[4], fall[4], rainAt[4], snowAt[4], gust[4], bolt[4], air[4];
+    uint32_t kinds[16];
 };
 
 struct Shot {
@@ -64,14 +66,14 @@ Cine cine(const Shot &s, int frame) {
     k.cam[3] = frame;
     k.moved[3] = 1;
     float a = s.sunDegrees * M_PI / 180;
-    k.sun[0] = -cosf(a), k.sun[1] = sinf(a) * 0.985f, k.sun[2] = sinf(a) * 0.17f;
+    k.sun[0] = -cosf(a), k.sun[1] = sinf(a) * 0.985f, k.sun[2] = sinf(a) * 0.17f, k.sun[3] = 1;
     for (int i = 0; i < 3; i++) k.moon[i] = -k.sun[i];
     k.moon[3] = 1;
     for (int i = 0; i < 3; i++) k.light[i] = k.sun[1] > 0 ? k.sun[i] : k.moon[i];
     k.light[3] = 1;
     k.sky[0] = 1, k.sky[1] = 1.2f + 3 * s.rain, k.sky[2] = 1, k.sky[3] = 1;
     k.cloud[0] = s.clouds, k.cloud[1] = 0.45f + 0.5f * s.rain, k.cloud[2] = 210, k.cloud[3] = 150;
-    k.quality[0] = 48, k.quality[1] = 5;
+    k.quality[0] = 48, k.quality[1] = 5, k.quality[2] = 1;
     k.weather[0] = s.rain;
     k.night[0] = fminf(fmaxf((-0.05f - k.sun[1]) / 0.2f, 0), 1), k.night[1] = 1, k.night[3] = 1;
     return k;

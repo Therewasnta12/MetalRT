@@ -190,6 +190,8 @@ static float cloudDensity(constant Cine& k, CloudMaps m, float3 p, bool detail) 
     if (h <= 0 || h >= 1) return 0;
     float2 drift = float2(k.wind.x, k.wind.y);
     float2 w = m.weather.sample(tiled, (p.xz + drift) / 8192, level(0)).rg;
+    // a second pattern moving the other way lets clouds form and dissolve instead of only passing by
+    w.r = saturate((w.r * 0.7 + m.weather.sample(tiled, (p.zx - drift * 0.5) / 4096, level(0)).r * 0.3 - 0.5) * 1.25 + 0.5);
     float cover = saturate((w.r - (1 - k.cloud.y * 1.2)) / 0.4);
     if (cover <= 0) return 0;
     float top = mix(0.35, 1.0, w.g * (0.5 + 0.5 * cover));
@@ -201,7 +203,7 @@ static float cloudDensity(constant Cine& k, CloudMaps m, float3 p, bool detail) 
         float f = m.noise.sample(tiled, float3(p.x + drift.x * 1.5, p.y - k.wind.z, p.z + drift.y * 1.5) / 128, level(0)).g;
         d = saturate(d - (1 - d) * mix(1 - f, f, saturate(h * 4)) * 0.6);  // ragged below, billowing above
     }
-    return d * 0.075 * (1 + k.weather.x);
+    return d * 0.075 * (1 + k.weather.x + k.weather.y);
 }
 
 struct Cloud {
@@ -230,7 +232,7 @@ static Cloud marchClouds(constant Cine& k, CloudMaps m, float3 d, int steps, int
     float3 above = m.skyView.sample(lutSampler, skyUv(float3(0, 1, 0))).rgb;
     float3 side = (m.skyView.sample(panorama, skyUv(normalize(float3(d.x, 0.12, d.z)))).rgb
                    + m.skyView.sample(panorama, skyUv(normalize(float3(sunDir.x, 0.12, sunDir.z)))).rgb) * 0.5;
-    float3 flash = float3(0.75, 0.8, 1) * k.weather.z;
+    float3 flash = detail ? float3(0.75, 0.8, 1) * k.weather.z * 2.5 : float3(0);  // not into the sky map: it would linger there
     float c = dot(d, sunDir), dt = (b - a) / steps, seen = 0, where = 0;
     float phase = mix(mieLobe(c, 0.75), mieLobe(c, -0.15), 0.45), wide = mieLobe(c, 0.35);
     float lightLeft = k.cloud.w * 0.5 / max(lightSteps, 1);
@@ -246,8 +248,9 @@ static Cloud marchClouds(constant Cine& k, CloudMaps m, float3 d, int steps, int
         }
         float h = saturate((p.y - k.cloud.z) / k.cloud.w);
         // the second term stands in for light scattered many times: it reaches deeper and has no direction
+        float3 lit = flash * (0.3 + h) / (1 + length_squared(d.xz * t - k.bolt.xz) / 40000);
         float3 s = sun * (exp(-depth) * phase + 0.55 * exp(-depth * 0.2) * wide) * 1.35
-                 + (above * (0.35 + 0.65 * h) + side * (0.55 - 0.2 * h)) * (1 - 0.35 * k.weather.x) + flash * (0.3 + h);
+                 + (above * (0.35 + 0.65 * h) + side * (0.55 - 0.2 * h)) * (1 - 0.35 * k.weather.x) + lit;
         float step = exp(-sigma * dt), part = out.left * (1 - step);
         out.light += s * part;
         where += t * part;
@@ -307,7 +310,7 @@ kernel void cloudKernel(constant Cine& k [[buffer(8)]], texture2d<float, access:
             float4 h = old.sample(lutSampler, was);
             float hd = oldDist.read(uint2(was * size)).r;
             bool same = far < 400 ? abs(hd - c.dist) < 0.4 * far + 40 : true;  // flying through them there is little to reuse
-            if (h.a >= 0 && same) now = mix(h, now, 0.09);
+            if (h.a >= 0 && same) now = mix(h, now, k.weather.z > 0 ? 0.5 : 0.09);
         }
     }
     out.write(now, id);
@@ -380,7 +383,7 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
     float3 through = airLight(trans, 0.05 + max(k.cam.y - 63, 0.0) * 0.001, d.y);
 
     float c = dot(d, k.sun.xyz), away = acos(clamp(c, -1.0, 1.0));
-    if (c > 0 && k.sun.y > -0.1) {
+    if (k.sun.w > 0.5 && c > 0 && k.sun.y > -0.1) {
         float disc = 1 - smoothstep(0.0150, 0.0165, away);
         float edge = 0.55 + 0.45 * sqrt(saturate(1 - away * away / (0.0165 * 0.0165)));
         light += through * disc * edge * 60 * dull;
@@ -394,9 +397,9 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
         float3 s = float3(d.x * k.night.y - d.y * k.night.z, d.x * k.night.z + d.y * k.night.y, d.z);  // turns with the night
         float band = exp(-pow(dot(s, normalize(float3(0.35, 0.25, 0.9))) * 3.6, 2.0));  // the galaxy seen edge on
         float dust = noise.sample(tiled, s * 0.45, level(0)).r, fine = noise.sample(tiled, s * 1.3, level(0)).g;
-        light += (stars(s, k.wind.w) * (1 + band) + float3(0.055, 0.06, 0.085) * band * smoothstep(0.3, 0.8, dust) * (0.4 + fine)) * dark;
+        if (k.quality.z > 0.5) light += (stars(s, k.wind.w) * (1 + band) + float3(0.055, 0.06, 0.085) * band * smoothstep(0.3, 0.8, dust) * (0.4 + fine)) * dark;
         float m = dot(d, k.moon.xyz);
-        if (m > 0.995) {
+        if (k.sun.w > 0.5 && m > 0.995) {
             float3 x = normalize(cross(k.moon.xyz, float3(0, 0, 1))), y = cross(x, k.moon.xyz);
             float2 q = float2(dot(d, x), dot(d, y)) / 0.034;
             float rr = dot(q, q);
@@ -411,7 +414,7 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
                 light = mix(light, light + through * face * (lit * 1.7 + 0.015) * dull, rim);
             }
         }
-        light += float3(0.5, 0.6, 0.8) * 0.05 * exp(-acos(clamp(m, -1.0, 1.0)) * 14) * k.moon.w * k.sky.z * dark;
+        if (k.sun.w > 0.5) light += float3(0.5, 0.6, 0.8) * 0.05 * exp(-acos(clamp(m, -1.0, 1.0)) * 14) * k.moon.w * k.sky.z * dark;
     }
 
     float3 c3;
@@ -419,6 +422,15 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
     if (cloud.a < 0 || (k.cloud.x > 0.5 && clouds.read(uint2(uv * float2(clouds.get_width(), clouds.get_height()))).a < 0)) {
         c3 = map.sample(panorama, skyUv(d)).rgb;
     } else {
+        // a middle layer of small puffs, between the big clouds and the ice clouds
+        if (k.cloud.x > 0.5 && d.y > 0.02 && k.cam.y < 700) {
+            float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * (800 - k.cam.y) + k.wind.xy) / 8192;
+            float where = noise.sample(tiled, float3(q * 3, 0.6), level(0)).r, puff = noise.sample(tiled, float3(q.x * 14, 0.4, q.y * 18), level(0)).r;
+            float fine = noise.sample(tiled, float3(q.x * 40, 0.15, q.y * 40), level(0)).g;
+            float a = smoothstep(0.55, 0.95, puff * 0.75 + fine * 0.35 + (where - 0.5) * 0.9 + (k.cloud.y - 0.5) * 0.3) * smoothstep(0.03, 0.22, d.y) * 0.6;
+            float3 day = airLight(trans, 5, k.sun.y) * exposure(k) * (0.07 + 0.35 * mieLobe(c, 0.55) * (1.2 - a));
+            light = mix(light, day + skyView.sample(lutSampler, skyUv(float3(0, 1, 0))).rgb * 0.8, a);
+        }
         // high thin ice clouds, far above the others
         if (k.cloud.x > 0.5 && d.y > 0.02) {
             float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * 1500 + k.wind.xy * 2) / 8192;
@@ -465,6 +477,7 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
         float3 p = dir * t;
         float height = max(p.y + k.cam.y - 62, 0.0);
         float sigma = k.fog.y * exp(-height / k.fog.z);
+        sigma *= 0.4 + 1.2 * vnoise(p.xz + u.camOff.xz + u.p6.xy, int2(19, 23), -k.wind.xy * float2(19, 23) / 1024);  // banks that drift with the wind
         float vis = 1;
         if (luma(sun) > 0.002) {
             if (k.haze.x > 0.5 && t < u.p4.w) vis = trace(s, p + u.camOff.xyz, u.sunDir.xyz, 96, SOLID).hit ? 0 : 1;
@@ -486,6 +499,95 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
         }
     }
     out.write(now, id);
+}
+
+// ---- rain and snow ----
+
+// The highest block of every column around the camera, so weather stops at roofs: x height, yz which column it is.
+// The texture wraps every 128 blocks: walking only replaces the columns that come into range, and an eighth is renewed each frame.
+kernel void roofKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
+                       constant int& renew [[buffer(2)]], const device Quad* quads [[buffer(3)]],
+                       texture2d<float, access::read_write> roof [[texture(0)]], uint2 id [[thread_position_in_grid]]) {
+    int2 origin = int2(u.info.yw), cam = int2(floor(u.camOff.xz)) + origin;
+    int2 column = cam + ((int2(id) - cam + 64) & 127) - 64;
+    float4 was = roof.read(id);
+    if (renew != 1 && all(int2(was.yz) == column) && (id.x + id.y * 3) % 8 != uint(u.camOff.w) % 8) return;
+    float3 o = float3(column.x - origin.x + 0.5, u.camOff.y + 160, column.y - origin.y + 0.5);
+    Hit h = trace({accel, quads}, o, float3(0, -1, 0), 512, SOLID | GLASS | WATER);
+    roof.write(float4(h.hit ? o.y - h.t + u.info.z : -1000, float2(column), 0), id);
+}
+
+struct Falling {
+    float3 at, speed;   // camera in the drops' own frame, their velocity in the world
+    float gap, wide, tall, amount, shutter;  // between layers, cell size, 0..1, seconds of motion one frame shows
+    bool snow;
+};
+
+// Upright layers of cells, one drop in each. In their own frame drops never move, so nothing has to be simulated or stored.
+// Layers across x and across z share the view by its direction, or they would be seen edge on.
+static void drops(constant Uniforms& u, constant Cine& k, texture2d<float, access::read> roof, Falling f, float3 ray, float dist,
+                  float pixel, float3 around, float3 sun, thread float4& acc) {
+    int layers = int(k.fall.z);
+    float level_ = max(length_squared(ray.xz), 1e-4);
+    for (int axis = 0; axis < 3; axis += 2) {
+        float along = ray[axis], share = along * along / level_;
+        if (share < 0.05) continue;
+        int side = 2 - axis, first = int(floor(f.at[axis] / f.gap)) + (along > 0 ? 1 : 0);
+        float2 smear = float2(f.speed[side], f.speed.y) * f.shutter * 0.5;
+        for (int i = 0; i < layers; i++) {
+            int plane = first + (along > 0 ? i : -i);
+            float t = (plane * f.gap - f.at[axis]) / along;
+            if (t > dist || acc.a < 0.05) break;
+            if (t < 0.35) continue;
+            float2 q = float2(f.at[side] + ray[side] * t, f.at.y + ray.y * t);
+            int column = int(floor(q.x / f.wide)) & (int(256 / f.wide) - 1);
+            uint h = hash(uint(plane & (int(256 / f.gap) - 1)) + hash(uint(column) + axis * 977u + (f.snow ? 31337u : 0u)));
+            if (f.snow) q.y += float(h & 255) / 255 * 0.7 * k.wind.w;  // no two flakes fall alike
+            float2 cell = floor(q / float2(f.wide, f.tall));
+            h = hash(h + uint(int(cell.y) & (int(256 / f.tall) - 1)));
+            if (float(h & 1023) / 1023 > f.amount * share * 1.3) continue;
+            float2 size = float2(f.wide, f.tall), room = 0.5 * size - abs(smear) - 0.05;
+            float2 centre = (cell + 0.5) * size + (float2(h >> 10 & 255, h >> 18 & 255) / 127.5 - 1) * max(room, 0.0) * (f.snow ? 0.6 : 1.0);
+            float big = float(h >> 26) / 63, sway = f.snow ? 0.06 : 0;
+            centre += sway * sin(k.wind.w * (1 + 1.5 * big) + float2(h & 63, h >> 6 & 63));
+            float real = f.snow ? mix(0.010, 0.032, big * big) : 0.005, radius = max(real, t * pixel * 0.75);
+            float2 off = q - centre;
+            off -= smear * clamp(dot(off, smear) / max(dot(smear, smear), 1e-6), -1.0, 1.0);
+            float a = smoothstep(radius, radius * 0.3, length(off));
+            if (a <= 0) continue;
+            float3 rel = ray * t;
+            float2 kind = k.surf.z > 0 ? float2(k.surf.z == 1, k.surf.z == 2) : climate(k, rel);
+            if ((f.snow ? kind.y : kind.x) < big * 0.98 + 0.01 || aboveRoof(u, roof, rel + u.camOff.xyz) < 0) continue;
+            // drops thinner than a pixel cover only part of it
+            a *= min(1.0, real / radius * (f.snow ? 1.6 : 2.2)) * (f.snow ? 0.9 : 0.42) * saturate((layers - i) / (0.35 * layers)) * saturate((t - 0.35) * (f.snow ? 0.4 : 1.0));
+            acc.rgb += acc.a * a * (around + sun);
+            acc.a *= 1 - a;
+        }
+    }
+}
+
+kernel void precipKernel(constant Uniforms& u [[buffer(0)]], constant Cine& k [[buffer(8)]],
+                         texture2d<float, access::read> src [[texture(0)]], depth2d<float, access::read> depthTex [[texture(1)]],
+                         texture2d<float, access::write> out [[texture(2)]], texture2d<float, access::read> roof [[texture(3)]],
+                         texture2d<float, access::sample> map [[texture(4)]], uint2 id [[thread_position_in_grid]]) {
+    float2 size = float2(src.get_width(), src.get_height()), uv = (float2(id) + 0.5) / size;
+    float d = depthTex.read(id);
+    float3 ray = normalize(unproject(u, uv, 0.5));
+    float dist = isSky(d) ? 1e4 : length(unproject(u, uv, d)), pixel = length(normalize(unproject(u, uv + float2(0, 1 / size.y), 0.5)) - ray);
+    float3 around = k.sky.x < 0.5 ? toLinear(u.skyColor.rgb) : (map.sample(panorama, skyUv(float3(0, 1, 0))).rgb
+                    + map.sample(panorama, skyUv(normalize(float3(-ray.x, 0.2, -ray.z)))).rgb) * 0.5;
+    around += float3(0.6, 0.7, 0.9) * k.bolt.w * 0.5;
+    float c = saturate(dot(ray, u.sunDir.xyz));
+    float3 sun = sunUp(u) ? u.sunColor.rgb : float3(0);
+    float4 acc = float4(0, 0, 0, 1);
+    if (k.fall.y > 0)
+        drops(u, k, roof, {k.snowAt.xyz, float3(k.gust.x, -k.gust.w, k.gust.y), 1, 0.5, 0.5, saturate(k.fall.y), 0.007, true},
+              ray, dist, pixel, around * 1.25 + 0.02, sun * (0.25 + 0.8 * pow(c, 6.0)), acc);
+    if (k.fall.x > 0)
+        drops(u, k, roof, {k.rainAt.xyz, float3(k.gust.x * 0.7, -k.gust.z, k.gust.y * 0.7), 2, 1, 2, saturate(k.fall.x), 0.035, false},
+              ray, dist, pixel, around * 1.1 + 0.02, sun * (0.1 + 1.2 * pow(c, 10.0)), acc);  // rain is clear: it shines against the light
+    float4 was = src.read(id);
+    out.write(acc.a < 1 ? float4(saturate(toDisplay(toLinear(was.rgb) * acc.a + acc.rgb)), was.a) : was, id);
 }
 
 // ---- the camera: runs last, on the finished picture ----

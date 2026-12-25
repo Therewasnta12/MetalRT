@@ -14,7 +14,7 @@ public class BenchGameTest implements FabricClientGameTest {
 
     @Override
     public void runTest(ClientGameTestContext context) {
-        if (System.getenv("METALRT_PROFILE") == null) return;
+        if (System.getenv("METALRT_PROFILE") == null || System.getenv("METALRT_CINE") != null && System.getenv("METALRT_BENCH") == null) return;
         apply(BASE);
         context.getInput().resizeWindow(1708, 960);
         context.runOnClient(mc -> mc.options.renderDistance().set(8));

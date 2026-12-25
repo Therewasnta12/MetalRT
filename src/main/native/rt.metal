@@ -32,7 +32,7 @@ struct Uniforms {
     float4 skyLight;    // vanilla's light map: what full sky light adds
     float4 blockLight;  // the same for full block light
     float4 ambient;
-    float4 p12;         // wetness, glass reflections, water absorption, reflections are averaged over frames
+    float4 p12;         // -, glass reflections, water absorption, reflections are averaged over frames
 };
 
 // Sky, weather and camera effects; mirrors MetalRT.fillCine
@@ -41,20 +41,28 @@ struct Cine {
     float4x4 prevViewProj;
     float4 cam;      // x and z in blocks (wrapped every 8192), y altitude, w frame index
     float4 moved;    // since the last frame, w 1 = drop history
-    float4 sun;      // direction, also below the horizon
+    float4 sun;      // direction, also below the horizon, w 1 = sun and moon are shown
     float4 moon;     // direction, share of the face that is lit
     float4 light;    // direction of whichever lights the world, w strength of cloud shadows
     float4 sky;      // on, haze, sun glow, exposure
     float4 cloud;    // on, cover, base altitude, thickness
-    float4 quality;  // cloud steps, cloud light steps, -, last frame's depth is usable
+    float4 quality;  // cloud steps, cloud light steps, stars, last frame's depth is usable
     float4 wind;     // cloud drift x and z, rise, seconds
-    float4 weather;  // rain, thunder, lightning
-    float4 night;    // star brightness, cos and sin of the star angle, side of the moon that is lit
+    float4 weather;  // how overcast, storm, lightning
+    float4 night;    // darkness, cos and sin of the star angle, side of the moon that is lit
     float4 fog;      // on, density per block, falloff height, steps
     float4 haze;     // traced shafts, aerial density per block, distance where the world ends, eye in open air
     float4 lens;     // depth of field, focus distance, motion blur, colour fringe
     float4 film;     // grain, flare, highlights, sky lights the world
     float4 grade;    // on, temperature, tint, shadows
+    float4 surf;     // wet ground, settled snow, what falls everywhere (0 by climate, 1 rain, 2 snow), 1 = snow lies everywhere
+    float4 fall;     // rain, snow, layers of drops
+    float4 rainAt;   // camera among the falling drops, which stand still in their own frame (wrapped every 256)
+    float4 snowAt;
+    float4 gust;     // wind x and z, fall speed of rain and of snow, blocks per second
+    float4 bolt;     // where lightning struck, from the camera; w its strength now
+    float4 air;      // camera within the climate grid, in blocks
+    uint4 kinds[4];  // climate grid: 16 x 16 columns of 16 blocks, two bits each, 0 dry, 1 rain, 2 snow
 };
 
 constant float MOONLIGHT = 0.0012, CLOUD_SHADOW_SPAN = 2048;
@@ -94,6 +102,24 @@ static float cloudShade(constant Cine& k, texture2d<float, access::sample> shade
     float2 q = (rel.xz + k.light.xz / max(k.light.y, 0.15) * up) / CLOUD_SHADOW_SPAN;
     float inside = 1 - smoothstep(0.4, 0.5, max(abs(q.x), abs(q.y)));
     return mix(1.0, shade.sample(lutSampler, q + 0.5).r, k.light.w * inside);
+}
+
+// share of rain (x) and snow (y) in the climate of a point given from the camera, blended across borders
+static float2 climate(constant Cine& k, float3 rel) {
+    float2 at = clamp((k.air.xy + rel.xz) / 16 - 0.5, 0.0, 14.99), f = smoothstep(0.1, 0.9, fract(at)), sum = 0;
+    for (int i = 0; i < 4; i++) {
+        int2 o = int2(i & 1, i >> 1), q = int2(at) + o;
+        uint kind = k.kinds[q.y >> 2][q.y & 3] >> (q.x * 2) & 3;
+        sum += (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y) * float2(kind == 1, kind == 2);
+    }
+    return sum;
+}
+
+// how wet (x) and how snowed over (y) open ground is there
+static float2 groundAt(constant Cine& k, float3 rel) {
+    if (k.surf.x <= 0 && k.surf.y <= 0) return 0;
+    float2 c = climate(k, rel);
+    return k.surf.xy * float2(k.surf.z == 1 || k.surf.w > 0.5 ? 1 : c.x, k.surf.w > 0.5 ? 1 : c.y);
 }
 
 struct Quad {
@@ -173,6 +199,22 @@ static bool clearPath(Scene s, float3 o, float3 d, float maxT) {
     it.force_opacity(forced_opacity::opaque);
     it.accept_any_intersection(true);
     return it.intersect(ray(o, d, 0.001, maxT), s.accel, SOLID).type == intersection_type::none;
+}
+
+// what rain and snow do to a surface that a ray found; it must see straight up
+static void weathered(constant Cine& k, float3 rel, thread Hit& h) {
+    if ((k.surf.x <= 0 && k.surf.y <= 0) || h.lightmap >> 4 < 15 || h.water || h.emit > 0) return;
+    float2 g = groundAt(k, rel);
+    if (h.face != 1) g.y = 0;
+    if (h.metal < 0.5) h.albedo *= 1 - 0.3 * g.x * (1 - g.y);
+    h.albedo = mix(h.albedo, float3(0.84, 0.87, 0.92), g.y);
+}
+
+// how far a point in mesh space is above the highest block of its column; the map follows the camera
+static float aboveRoof(constant Uniforms& u, texture2d<float, access::read> roof, float3 p) {
+    float2 d = abs(p.xz - u.camOff.xz);
+    if (max(d.x, d.y) > 61) return 0;
+    return p.y + u.info.z - roof.read(uint2((int2(floor(p.xz)) + int2(u.info.yw)) & 127)).r;
 }
 
 static uint pcg(thread uint& s) {
@@ -345,6 +387,7 @@ static float4 gather(Bound b, float3 p, float3 n, thread uint& seed) {
         if (!h.hit) got.rgb += sky(b.u, b.cine, b.skyMap, rd);
         else {
             float3 q = p + rd * h.t;
+            weathered(b.cine, q - b.u.camOff.xyz, h);
             int at = findCell(b.cells, cellKey(b.u, q, h), false);
             float4 there = at >= 0 && b.cells[at].count >= 4 ? float4(half4(b.cells[at].light))
                                                              : float4(0, 0, 0, sunAt(b, q + h.n * 0.01, h.n));
@@ -560,6 +603,30 @@ static float shadowFromMap(constant Uniforms& u, texture2d<float, access::read> 
     return lit / 9;
 }
 
+// where water stands on level ground, 0 to 1
+static float puddleAt(constant Uniforms& u, float3 p, float wet) {
+    float2 at = p.xz + u.p6.xy;
+    float n = vnoise(at, int2(97, 103), 0) * 0.65 + vnoise(at, int2(331, 307), 0) * 0.35;
+    return smoothstep(0.0, 0.14, n - mix(0.85, 0.46, wet));
+}
+
+// Rings that drops leave on standing water: slope in xy, crest in z.
+static float3 rings(float2 p, float seconds, float amount) {
+    float3 sum = 0;
+    for (int i = 0; i < 2; i++) {
+        float2 q = p * (i ? 1.9 : 1.4) + i * 7.3, c = floor(q);
+        uint h = hash(uint(int(c.x) + 4096) + hash(uint(int(c.y) + 4096) + i));
+        float age = seconds * 1.6 + float(h & 255) / 256;
+        h = hash(h + uint(age));  // another spot every time
+        age = fract(age);
+        if (float(h & 255) / 255 > amount) continue;
+        float2 d = q - c - 0.5 - (float2(h >> 8 & 255, h >> 16 & 255) / 255 - 0.5) * 0.4;
+        float r = length(d), off = r - age * 0.32, wave = sin(off * 45) * exp(-abs(off) * 22) * (1 - age);
+        sum += float3(d / max(r, 1e-3) * wave, max(wave, 0.0));
+    }
+    return sum;
+}
+
 struct Surface {
     Hit surf;
     float3 p, n, v;
@@ -580,7 +647,7 @@ static bool skipPixel(constant Uniforms& u, Scene s, float2 uv, float d) {
     return !(top.hit && top.water);
 }
 
-static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::read> depthTex, int2 c, float d) {
+static Surface surfaceAt(constant Uniforms& u, Scene s, constant Cine& k, texture2d<float, access::read> roof, depth2d<float, access::read> depthTex, int2 c, float d) {
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
     float2 px = 1 / dsize;
     float2 cuv = (float2(c) + 0.5) * px;
@@ -628,11 +695,14 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // plants, leaves and entities: per-pixel normals there are noise, so light them evenly
     bool foliage = !surf.hit || surf.leaves;
     if (foliage) n = float3(0, 1, 0);
-    // rain: a film of water smooths what faces the open sky, standing in puddles here and there
-    if (u.p12.x > 0 && surf.hit && !foliage && !surf.water && metal < 0.5 && n.y > 0.7 && dist < 64) {
-        float2 at = p.xz + u.p6.xy;
-        float puddle = smoothstep(0.42, 0.62, vnoise(at, int2(97, 103), 0) * 0.65 + vnoise(at, int2(331, 307), 0) * 0.35);
-        if (!trace(s, p + n * 0.02, float3(0, 1, 0), 48, SOLID).hit) rough = mix(rough, mix(0.42, 0.06, puddle), u.p12.x);
+    // rain: a film of water smooths what faces the open sky, standing in puddles here and there; snow is dull
+    if ((k.surf.x > 0 || k.surf.y > 0) && surf.hit && !foliage && !surf.water && metal < 0.5) {
+        float2 g = groundAt(k, p - u.camOff.xyz);
+        if (n.y > 0.7 && aboveRoof(u, roof, p) > -0.06) {
+            bool soaks = surf.albedo.g > 1.15 * max(surf.albedo.r, surf.albedo.b);  // shortcut: green means grass; needs a material flag if another green block must hold puddles
+            rough = mix(rough, min(rough, soaks ? 0.75 : mix(0.45, 0.05, puddleAt(u, p, g.x))), saturate(g.x * 1.5));
+            rough = mix(rough, 0.95, g.y);
+        } else if (abs(n.y) < 0.3 && aboveRoof(u, roof, p + n * 0.3) > 0) rough = mix(rough, min(rough, 0.6), g.x);
     }
     return {surf, p, n, v, dist, eps, rough, metal, albedo, foliage};
 }
@@ -652,6 +722,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                         texture2d<float, access::read> hMoments [[texture(8)]],
                         texture2d<float, access::read> hGeom [[texture(9)]],
                         constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(10)]],
+                        texture2d<float, access::read> roof [[texture(11)]],
                         uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
     Bound b = {u, s, entities, cells, lamps, cine, skyMap};
@@ -667,7 +738,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         outMat.write(float4(0, 0, 0, 1), id);
         return;
     }
-    Surface at = surfaceAt(u, s, depthTex, c, d);
+    Surface at = surfaceAt(u, s, cine, roof, depthTex, c, d);
     Hit surf = at.surf;
     float3 p = at.p, n = at.n, v = at.v, albedo = at.albedo;
     float dist = at.dist, eps = at.eps, rough = at.rough, metal = at.metal;
@@ -693,7 +764,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             if (abs(hGeom.read(q).w - length(was)) < 0.03 * dist + 0.1 && m.x >= 12)
                 samples = max(m.z - m.y * m.y, 0.0) < 0.04 * m.y * m.y + 1e-3 || m.x >= 32 ? 1 : (samples + 1) / 2;
             // whole 8x8 groups rest in turn, see reflectKernel
-            rest = m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
+            rest = cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
                 && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < 0.5;
         }
     }
@@ -711,6 +782,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             gi += sky(u, cine, skyMap, rd);
             continue;
         }
+        weathered(cine, o + rd * h.t - u.camOff.xyz, h);
         float3 hp = o + rd * h.t, got = leaving(b, hp, h, arrivingAt(b, hp, h, refresh, seed));
         gi += got * min(1.0, 3 / max(max3(got.x, got.y, got.z), 1e-4));  // a tiny bright source must not leave fireflies
     }
@@ -776,6 +848,13 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     } else if (u.p11.x > 0 && !rest) {
         lamp += lampLight(b, o, n, foliage, samples < stride ? 1 : int(u.p11.y), seed);
         lamp *= min(1.0, 4 / max(max3(lamp.x, lamp.y, lamp.z), 1e-4));
+    }
+
+    if (cine.bolt.w > 0 && !distant) {  // lightning: a tall thin lamp, checked with one shadow ray somewhere along it
+        float3 to = cine.bolt.xyz + u.camOff.xyz + float3(0, 4 + 50 * rnd(seed), 0) - o;
+        float d = length(to), facing = foliage ? 0.6 : saturate(dot(n, to / d));
+        if (facing > 0 && clearPath(s, foliage ? o + to / d : o, to / d, min(d - 1, 256.0)))
+            lamp += float3(0.8, 0.87, 1) * (cine.bolt.w * facing * 2.2 / (1 + d * d / 6400));
     }
 
     bool water = surf.hit && surf.water && u.p5.x > 0.5 && u.p5.w < 0.5;
@@ -851,6 +930,7 @@ static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2
             finished(u, last, point, col);
         } else {
             // shaded the way the composite shades what is on screen
+            weathered(b.cine, point.xyz, h);
             float3 hp = o + rd * h.t, base = vanilla(u, h);
             light = arrivingAt(b, hp, h, refresh, seed);
             col = base;
@@ -941,6 +1021,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
                           primitive_acceleration_structure entities [[buffer(4)]],
                           device Cell* cells [[buffer(6)]], const device Lamp* lamps [[buffer(7)]],
                           constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(10)]],
+                        texture2d<float, access::read> roof [[texture(11)]],
                           uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
     Bound b = {u, s, entities, cells, lamps, cine, skyMap};
@@ -973,7 +1054,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     bool dull;
     if (!sharedSurface(u, geom, mat, uv, length(unproject(u, uv, d)), at, dull)) {
         if (dull || skipPixel(u, s, uv, d)) return;
-        at = surfaceAt(u, s, depthTex, c, d);
+        at = surfaceAt(u, s, cine, roof, depthTex, c, d);
     }
     bool water = at.surf.hit && at.surf.water;
     bool waterOn = water && u.p5.x > 0.5 && u.p5.w < 0.5;
@@ -982,6 +1063,8 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     float3 n = at.n, v = at.v;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
     if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 80));
+    if (cine.fall.x > 0 && at.n.y > 0.9 && at.rough < 0.3 && at.dist < 24 && aboveRoof(u, roof, at.p) > -0.2)
+        n = normalize(n + float3(1, 0, 1) * rings(at.p.xz + u.p6.xy, u.p6.z, cine.fall.x * climate(cine, at.p - u.camOff.xyz).x).xzy * 0.5 * (1 - at.dist / 24));
     outGeom.write(float4(n * (1 + at.rough), at.dist), id);
     // a surface that returns 3% of its surroundings gets an eighth of the rays of one that mirrors them
     float3 E = envBRDF(float3(water ? 0.02 : at.metal), at.rough, saturate(dot(n, -v)));
@@ -1134,7 +1217,7 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                            texture2d<float, access::write> outLight [[texture(6)]],
                            texture2d<float, access::write> outRefl [[texture(7)]],
                            texture2d<float, access::read> hMoments [[texture(8)]],  // frames, mean, mean square
-                           texture2d<float, access::write> outMoments [[texture(9)]],
+                           texture2d<float, access::write> outMoments [[texture(9)]], constant Cine& k [[buffer(8)]],
                            uint2 id [[thread_position_in_grid]]) {
     float4 l = light.read(id), r = refl.read(id), g = geom.read(id);
     bool rest = l.a < 0;
@@ -1176,7 +1259,7 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                 if (rest) count = om.x;
                 l = mix(l, ol, keep);
                 moments = mix(moments, om.yz, keep);
-                r.rgb = mix(r.rgb, orf.rgb, rest ? 1 : min(keep, 0.93));  // lamps are carried around: shorter memory
+                r.rgb = mix(r.rgb, orf.rgb, rest ? 1 : min(keep, k.bolt.w > 0 ? 0.3 : 0.93));  // lamps are carried around: shorter memory
                 // sunlight: old values may only lie within what rays nearby see now, so a moving shadow
                 // updates at once while a noisy penumbra still averages out
                 float lo = r.a, hi = r.a;
@@ -1297,6 +1380,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> clouds [[texture(13)]],
                             texture2d<float, access::sample> cloudDist [[texture(14)]],
                             texture2d<float, access::sample> skyView [[texture(15)]],
+                            texture2d<float, access::read> roof [[texture(16)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1448,6 +1532,23 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             uint2 moved = uint2(clamp(ruv * float2(ssize), float2(0), float2(ssize) - 1));
             float4 mg = specGeom.read(moved);
             if (dist < 48 && mg.w >= 0 && abs(mg.w - dist) < 0.1 * dist + 0.2) specLight = spec.read(moved).rgb;
+        }
+        if ((k.surf.x > 0 || k.surf.y > 0) && !waterPx && u.p5.w < 0.5 && tag < 3.5 && !(tag > 1.5 && tag < 2.5)) {
+            float3 rel = ray_ * dist, p = rel + u.camOff.xyz, n = normalize(nearGeom.xyz);
+            float2 ground = groundAt(k, rel), at_ = p.xz + p.y * 0.7 + u.p6.xy;
+            bool mapped = max(abs(rel.x), abs(rel.z)) <= 60;
+            float over = mapped ? aboveRoof(u, roof, p - n * 0.03) + 0.03 * n.y : n.y > 0.7 ? 0 : -1;
+            // drifts grow from patches, and a ragged edge hangs over the side of the block
+            float patchy = vnoise(at_, int2(331, 307), 0) * 0.55 + vnoise(at_, int2(1801, 1693), 0) * 0.45;
+            float snow = smoothstep(patchy * 0.7, patchy * 0.7 + 0.3, ground.y) * smoothstep(-0.05 - 0.3 * ground.y * patchy, -0.02, over) * (over < 0.12 ? 1 : 0);
+            float wet = mapped ? (aboveRoof(u, roof, p + n * 0.3) > -0.06 ? 1 : 0) : n.y > 0.7 ? 1 : 0.5;
+            wet *= ground.x * (1 - snow) * (n.y > 0.5 ? 1 : 0.6);
+            c *= 1 - (tag < 1.5 ? 0.3 : 0.1) * wet;  // water in the pores swallows light; metal only gets a film
+            float3 day = min(u.ambient.rgb + 0.04 + u.skyLight.rgb, 1.0);
+            c = mix(c, float3(0.90, 0.93, 0.97) * day * (0.94 + 0.06 * vnoise(at_ * 3, int2(1801, 1693), 0)), snow * 0.96);
+            m.rgb = mix(m.rgb, float3(0.9), snow);
+            if (k.fall.x > 0 && n.y > 0.7 && dist < 20 && wet > 0.1)  // splashes
+                c += dot(day, float3(0.3333)) * rings(p.xz + u.p6.xy, u.p6.z, k.fall.x).z * 0.25 * wet * (1 - dist / 20);
         }
         float3 base = c;
         c *= l.a;
