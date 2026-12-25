@@ -16,11 +16,13 @@
 static id<MTLDevice> gDevice;
 static id<MTLCommandQueue> gQueue;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipes;
-// Profiling only: METALRT_AB=<rt.metal>[:<rt.metal>...] takes turns with the built-in shader (B) every 16 frames,
-// so all (A1, A2...) are timed under the same clocks and load.
+// Profiling only: METALRT_AB=<rt.metal>[:<rt.metal>...] takes turns with the built-in shader (B) every 24 frames,
+// so all (A1, A2...) are timed under the same clocks and load. They share their history, so the first 8 frames of a turn are
+// not counted.
 static std::vector<NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *> gOthers;
 static size_t gUse = 0;  // 0 is the built-in shader
-static std::string variant() { return gOthers.empty() ? "" : gUse ? "A" + std::to_string(gUse) + "." : "B."; }
+static bool gWarmUp = false;
+static std::string variant() { return gOthers.empty() ? "" : gWarmUp ? "-" : gUse ? "A" + std::to_string(gUse) + "." : "B."; }
 // Orders our queue against MetalRender's Metal 4 queue without stalling the CPU.
 static id<MTLSharedEvent> gEvent;
 static uint64_t gEventValue = 0;
@@ -38,9 +40,13 @@ static std::vector<uint32_t> gPendingQuads;
 // quads are solid, how many glass (the rest is water), first quad in the sent corners or -1 if they are unchanged
 static const int kSection = 11;
 static std::vector<int32_t> gPendingSections;
+static std::vector<int32_t> gBuiltSections;  // the table gAccel was built from, as geometryOf() returns it
+struct Box { simd_float3 lo, hi; };
+
 struct Blas {
     int32_t version;
     id<MTLAccelerationStructure> accel[3];  // solid, glass, water; nil where there is none
+    Box glass;  // around the glass, relative to the section
 };
 static id<MTLResidencySet> gSceneResident;  // the scene's structures: thousands, so only touched when it changes
 static id<MTLBuffer> gCells;  // light remembered per block face, see Cell in rt.metal
@@ -50,6 +56,7 @@ static std::unordered_map<uint64_t, Blas> gSections;
 static NSArray<id<MTLAccelerationStructure>> *gUsed;  // everything the instance structure points at
 static bool gPending = false;
 static bool gGlass = false;  // any in the scene? if not, the rays that look for it are skipped
+static std::vector<Box> gGlassBoxes;  // one per section that has any
 
 // Metal 4 objects for tracing. Nothing is tracked or retained for us, so each frame in flight keeps its own.
 struct Frame {
@@ -69,6 +76,7 @@ static std::map<std::string, std::vector<double>> gSamples;
 static std::mutex gSampleLock;  // the build command buffer reports from another thread
 static NSUInteger gWidth = 0, gHeight = 0;
 static void sample(const std::string &name, double value) {
+    if (name[0] == '-') return;  // a warm-up frame
     std::lock_guard<std::mutex> lock(gSampleLock);
     auto &v = gSamples[name];
     if (v.size() < 4096) v.push_back(value);
@@ -88,8 +96,10 @@ static id<MTL4ArgumentTable> gTable;
 static const int kConstants[] = {0, 1, 2, 4, 8, 16};
 static std::atomic<float> gGpuMs{0};
 static std::vector<float> gFluids;  // struct Fluids in rt.metal
-static id<MTLRenderPipelineState> gDropPipe, gCrownPipe;
+static id<MTLRenderPipelineState> gDropPipe, gCrownPipe, gRingPipe;
 static const NSUInteger kFluidsAt = 3072, kFluidsMax = 32 + 16 * 80;  // in the constants buffer
+static const NSUInteger kGlassAt = 4608, kGlassMax = 64;  // glassOnScreen: how many, then a float4 each
+static_assert(kFluidsAt + kFluidsMax <= kGlassAt, "fluid and glass data overlap");
 static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
 
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
@@ -101,11 +111,16 @@ static const int INFO = 192, DEBUG_VIEW = 48 + 9 * 4;  // p4.x
 static std::atomic<float> gInterpMs{0};  // index of info.x in the uniforms, set below
 static int gExtraIdx = 0, gStreak = 0;  // frames in a row with usable motion
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
-static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3
+static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3; no ray starts from gSpecGeom, so half floats do
 static id<MTL4FXSpatialScaler> gScaler;  // reflections to full resolution; nil unless that quality is chosen
 static id<MTLTexture> gSpecFull;
 static id<MTLFence> gScalerFence;
+static NSUInteger gSpecWidth = 0;
+// which of the optional passes run, as far as they need textures of their own
+struct Uses { bool mirrors, motion, taa, interp, shadowMap, last; };
 static int gIdx = 0;
+static id<MTLBuffer> gTiles;  // kTileLists dispatch sizes, then as many lists of 8x8 tiles
+static const NSUInteger kTileLists = 2;
 // sky and camera effects; the ones that are switched off are not allocated
 static id<MTLTexture> gTrans, gMulti, gSkyView, gSkyMap, gNoise, gWeather, gSkyOut, gCloud[2], gCloudDist[2], gCloudShade, gFog[2], gRoof;
 static id<MTLTexture> gPlain;  // bound where a disabled effect's texture would be
@@ -124,14 +139,16 @@ static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) 
     return [gDevice newTextureWithDescriptor:d];
 }
 
+static NSUInteger tilesIn(id<MTLTexture> t) { return ((t.width + 7) / 8) * ((t.height + 7) / 8); }
+
 static id<MTLLibrary> gLibrary;
 
 // Needs the picture's pixel format, so it waits for the first frame.
 static NSString *makeSplashPipes(MTLPixelFormat format) {
     NSError *err = nil;
-    for (int crown = 0; crown < 2; crown++) {
+    for (int kind = 0; kind < 3; kind++) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-        d.vertexFunction = [gLibrary newFunctionWithName:crown ? @"crownVertex" : @"dropVertex"];
+        d.vertexFunction = [gLibrary newFunctionWithName:@[ @"dropVertex", @"crownVertex", @"ringVertex" ][kind]];
         d.fragmentFunction = [gLibrary newFunctionWithName:@"splashFragment"];
         MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
         c.pixelFormat = format;
@@ -141,7 +158,7 @@ static NSString *makeSplashPipes(MTLPixelFormat format) {
         c.writeMask = MTLColorWriteMaskAll & ~MTLColorWriteMaskAlpha;
         id<MTLRenderPipelineState> p = [gDevice newRenderPipelineStateWithDescriptor:d error:&err];
         if (!p) return err.localizedDescription;
-        (crown ? gCrownPipe : gDropPipe) = p;
+        (kind == 0 ? gDropPipe : kind == 1 ? gCrownPipe : gRingPipe) = p;
     }
     return nil;
 }
@@ -179,14 +196,14 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     gEvent = [device newSharedEvent];
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
-    table.maxBufferBindCount = 10;
+    table.maxBufferBindCount = 12;
     table.maxTextureBindCount = 19;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
         f.allocator = [device newCommandAllocator];
         f.cb = [device newCommandBuffer];
-        f.constants = [device newBufferWithLength:kFluidsAt + kFluidsMax options:MTLResourceStorageModeShared];
+        f.constants = [device newBufferWithLength:kGlassAt + 16 * (kGlassMax + 1) options:MTLResourceStorageModeShared];
         f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
         for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
@@ -221,6 +238,24 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
 
 // Built with the classic API: M1 and M2 refuse Metal 4 structure builds, but their Metal 4 queue can trace these.
 // One structure per chunk section, so a change only rebuilds that section, plus a small instance structure over them.
+// The table without the column that only says where new corners were sent.
+static std::vector<int32_t> geometryOf(std::vector<int32_t> rows) {
+    for (size_t i = kSection - 1; i < rows.size(); i += kSection) rows[i] = -1;
+    return rows;
+}
+
+// Only light or colour changed: new quad data for the structures we have. False when they must be built again.
+static bool refreshMaterials() {
+    if (!gAccel || geometryOf(gPendingSections) != gBuiltSections) return false;
+    Timed timed{"cpu.refreshMaterials"};
+    // a new buffer: frames in flight still read the old one, and keep it alive
+    id<MTLBuffer> data = [gDevice newBufferWithBytes:gPendingQuads.data() length:gPendingQuads.size() * 4 options:MTLResourceStorageModeShared];
+    if (!data) return false;
+    gQuads = data;
+    gPendingVerts.clear();
+    return true;
+}
+
 static void buildScene(id<MTLCommandBuffer> cb) {
     Timed timed{"cpu.buildScene"};
     gPending = false;
@@ -236,6 +271,7 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     }
 
     gGlass = false;
+    gGlassBoxes.clear();
     std::unordered_map<uint64_t, Blas> next;
     NSMutableArray<id<MTLAccelerationStructure>> *used = [NSMutableArray new];
     std::vector<MTLAccelerationStructureUserIDInstanceDescriptor> instances;
@@ -262,13 +298,18 @@ static void buildScene(id<MTLCommandBuffer> cb) {
         // each kind gets its own structure and mask bit: rays that ignore water or glass never enter it
         const NSUInteger counts[3] = {(NSUInteger)s[8], (NSUInteger)s[9], (NSUInteger)(s[4] - s[8] - s[9])};
         auto old = gSections.find(key);
-        Blas blas = {s[2], {nil, nil, nil}};
+        Blas blas = {s[2], {nil, nil, nil}, {}};
         if (old != gSections.end() && old->second.version == s[2]) blas = old->second;
         else {
             auto sent = gPendingVerts.find(key);
             if (sent == gPendingVerts.end() || sent->second.version != s[2]) continue;
             id<MTLBuffer> verts = [gDevice newBufferWithBytes:sent->second.verts.data() length:sent->second.verts.size() * 4
                                                       options:MTLResourceStorageModeShared];
+            blas.glass = {simd_make_float3(INFINITY, INFINITY, INFINITY), simd_make_float3(-INFINITY, -INFINITY, -INFINITY)};
+            for (const float *p = sent->second.verts.data() + counts[0] * 12, *end = p + counts[1] * 12; p < end; p += 3) {
+                simd_float3 v = simd_make_float3(p[0], p[1], p[2]);
+                blas.glass = {simd_min(blas.glass.lo, v), simd_max(blas.glass.hi, v)};
+            }
             NSUInteger at = 0;
             for (int kind = 0; kind < 3; at += counts[kind++]) {
                 if (!counts[kind]) continue;
@@ -295,6 +336,11 @@ static void buildScene(id<MTLCommandBuffer> cb) {
         next[key] = blas;
 
         gGlass |= counts[1] > 0;
+        if (counts[1]) {
+            simd_float3 origin;
+            memcpy(&origin, s + 5, 12);
+            gGlassBoxes.push_back({blas.glass.lo + origin, blas.glass.hi + origin});
+        }
         NSUInteger first = s[3];
         for (int kind = 0; kind < 3; first += counts[kind++]) {
             if (!blas.accel[kind]) continue;
@@ -340,10 +386,10 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     gSceneResident = [gDevice newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     for (id<MTLAllocation> a in used) [gSceneResident addAllocation:a];
     [gSceneResident addAllocation:accel];
-    [gSceneResident addAllocation:data];
     [gSceneResident commit];
     gAccel = accel;
     gQuads = data;
+    gBuiltSections = geometryOf(gPendingSections);
 }
 
 // Entities move every frame, so they get a small structure of their own that only sun rays look at.
@@ -377,6 +423,35 @@ static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
     return accel;
 }
 
+// Whether nothing that bounced and lamp light depends on has changed for as long as the history remembers: no block nearby,
+// no lamp, no jump in the sky's colours. Mobs only stop sun rays, which are new every frame.
+static bool steady(const float *u) {
+    static std::vector<float> lights;
+    static float sky[8];
+    static uint64_t blocks = 0;
+    static int since = 0;
+    bool changed = u[55] > 0.5f || lights != gLights;  // u[55]: history dropped
+    if (gPending) {  // somewhere in a loaded world a block changes every second: only shapes within 64 blocks count
+        uint64_t now = 0;
+        for (size_t i = 0; i < gPendingSections.size(); i += kSection) {
+            float at[3];
+            memcpy(at, &gPendingSections[i + 5], 12);
+            if (MAX(fabsf(at[0]), MAX(fabsf(at[1]), fabsf(at[2]))) > 64) continue;
+            for (int c : {0, 1, 2}) now = (now ^ (uint32_t)gPendingSections[i + c]) * 0x100000001b3;
+        }
+        changed |= now != blocks;
+        blocks = now;
+    }
+    for (int i = 0; i < 8; i++) changed |= fabsf(u[60 + i] - sky[i]) > 0.03f;  // sunColor, skyColor
+    if (changed) {
+        lights = gLights;
+        memcpy(sky, u + 60, sizeof(sky));
+        since = 0;
+    } else since++;
+    if (gProfile) sample("count.steady", since);
+    return since > 120;
+}
+
 static void makeScaler(id<MTLTexture> from, NSUInteger w, NSUInteger h) {
     static id<MTL4Compiler> compiler;
     static NSUInteger tried[4];  // a size that was refused is not asked for again every frame
@@ -404,13 +479,19 @@ static void makeScaler(id<MTLTexture> from, NSUInteger w, NSUInteger h) {
     if (gSpecFull && gScalerFence) gScaler = scaler;
 }
 
+// For what only some settings use: made when they are switched on, given back when they go off (frames in flight keep theirs).
+static void need(bool wanted, id<MTLTexture> __strong &t, MTLPixelFormat f, NSUInteger w, NSUInteger h) {
+    if (!wanted) t = nil;
+    else if (!t || t.width != w || t.height != h || t.pixelFormat != f) t = makeTexture(f, w, h);
+}
+
 // Returns true when history is invalid.
-static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes, bool fineSpec) {
+static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes, bool fineSpec, Uses uses) {
     NSUInteger w = color.width, h = color.height;
     NSUInteger rw = MAX(w / div, (NSUInteger)1), rh = MAX(h / div, (NSUInteger)1);
     NSUInteger sdiv = fineSpec ? MAX(div / 2, (NSUInteger)1) : div;  // reflection resolution
     bool changed = !gColor || gColor.width != w || gColor.height != h || gColor.pixelFormat != color.pixelFormat ||
-                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh || gSpec[0].width != MAX(w / sdiv, (NSUInteger)1);
+                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh || gSpecWidth != MAX(w / sdiv, (NSUInteger)1);
     if (changed) {
         gColor = makeTexture(color.pixelFormat, w, h);
         gDepth = makeTexture(depth.pixelFormat, w, h);
@@ -429,21 +510,28 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
             gWave[i] = makeTexture(MTLPixelFormatRGBA32Float, 512, 512);
         }
         gField = makeTexture(MTLPixelFormatRG16Float, 512, 512);
-        for (int i = 0; i < 4; i++) gSpec[i] = makeTexture(MTLPixelFormatRGBA16Float, MAX(w / sdiv, (NSUInteger)1), MAX(h / sdiv, (NSUInteger)1));
-        for (int i = 0; i < 2; i++) gSpecGeom[i] = makeTexture(MTLPixelFormatRGBA32Float, gSpec[0].width, gSpec[0].height);
         MTLTextureDescriptor *world = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat width:w height:h mipmapped:NO];
         world.storageMode = MTLStorageModePrivate;
         world.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;  // splashes
-        for (int i = 0; i < 2; i++) {
-            gMotion[i] = makeTexture(MTLPixelFormatRGBA32Float, w, h);
-            gTaa[i] = makeTexture(MTLPixelFormatRGBA16Float, w, h);
-            gWorld[i] = [gDevice newTextureWithDescriptor:world];
-        }
-        gFinal = [gDevice newTextureWithDescriptor:world];  // splashes are drawn into it
-        gInterp = makeTexture(color.pixelFormat, w, h);
+        for (int i = 0; i < 2; i++) gWorld[i] = [gDevice newTextureWithDescriptor:world];
+        gFinal = nil;
+        gTiles = [gDevice newBufferWithLength:kTileLists * (16 + 4 * tilesIn(gOut)) options:MTLResourceStorageModePrivate];
         gStreak = 0;
     }
-    if (!gShadow || gShadow.width != shadowRes) gShadow = makeTexture(MTLPixelFormatR32Float, shadowRes, shadowRes);
+    gSpecWidth = MAX(w / sdiv, (NSUInteger)1);
+    for (id<MTLTexture> __strong &t : gSpec) need(uses.mirrors, t, MTLPixelFormatRGBA16Float, gSpecWidth, MAX(h / sdiv, (NSUInteger)1));
+    for (id<MTLTexture> __strong &t : gSpecGeom) need(uses.mirrors, t, MTLPixelFormatRGBA16Float, gSpecWidth, MAX(h / sdiv, (NSUInteger)1));
+    for (id<MTLTexture> __strong &t : gMotion) need(uses.motion, t, MTLPixelFormatRGBA32Float, w, h);
+    for (id<MTLTexture> __strong &t : gTaa) need(uses.taa, t, MTLPixelFormatRGBA16Float, w, h);
+    need(uses.interp, gInterp, color.pixelFormat, w, h);
+    need(uses.shadowMap, gShadow, MTLPixelFormatR32Float, shadowRes, shadowRes);
+    if (!uses.last) gFinal = nil;
+    else if (!gFinal) {  // splashes are drawn into it
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat width:w height:h mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        gFinal = [gDevice newTextureWithDescriptor:d];
+    }
     return changed;
 }
 
@@ -476,9 +564,12 @@ static void collect(Frame &f) {
     f.passes.clear();
 }
 
+// passes the other shader lacks run as built in
+static id<MTLComputePipelineState> pipeOf(NSString *name) { return (gUse ? gOthers[gUse - 1][name] : nil) ?: gPipes[name]; }
+
 static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<MTLTexture> sizeOf,
                 NSArray<id<MTLTexture>> *textures, int constant = 0) {
-    id<MTLComputePipelineState> pipe = (gUse ? gOthers[gUse - 1][name] : nil) ?: gPipes[name];  // passes the other shader lacks run as built in
+    id<MTLComputePipelineState> pipe = pipeOf(name);
     if (!pipe) return;  // the older shader of an A/B run has no such pass
     for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
     int slot = 0;
@@ -495,6 +586,39 @@ static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<
     }
 }
 
+static void finishPass(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, int constant = 0) {
+    barrier(enc);
+    if (f.stamps) stamp(enc, f, std::string(name.UTF8String) + (constant ? "." + std::to_string(constant) : ""));
+}
+
+// Sorts the 8x8 tiles of `target` into two lists, for runTiles.
+static void sortTiles(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, NSArray<id<MTLTexture>> *textures, id<MTLTexture> target) {
+    for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
+    [gTable setAddress:gTiles.gpuAddress atIndex:10];
+    [gTable setAddress:gTiles.gpuAddress + 16 * kTileLists atIndex:11];
+    [enc setArgumentTable:gTable];
+    [enc setComputePipelineState:pipeOf(@"tileResetKernel")];
+    [enc dispatchThreads:MTLSizeMake(kTileLists, 1, 1) threadsPerThreadgroup:MTLSizeMake(kTileLists, 1, 1)];
+    barrier(enc);
+    [enc setComputePipelineState:pipeOf(name)];
+    [enc dispatchThreads:MTLSizeMake((target.width + 7) / 8, (target.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    finishPass(enc, f, name);
+}
+
+// Like run, but only on the tiles sortTiles put in this list.
+static void runTiles(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, NSUInteger list, id<MTLTexture> target,
+                     NSArray<id<MTLTexture>> *textures, int constant = 0) {
+    for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
+    int slot = 0;
+    while (slot < 5 && kConstants[slot] != constant) slot++;
+    [gTable setAddress:f.constants.gpuAddress + 1024 + 16 * slot atIndex:2];
+    [gTable setAddress:gTiles.gpuAddress + 16 * kTileLists + 4 * list * tilesIn(target) atIndex:10];
+    [enc setComputePipelineState:pipeOf(name)];
+    [enc setArgumentTable:gTable];
+    [enc dispatchThreadgroupsWithIndirectBuffer:gTiles.gpuAddress + 16 * list threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    finishPass(enc, f, name, constant);
+}
+
 static void copy(id<MTL4ComputeCommandEncoder> enc, NSArray<id<MTLTexture>> *from, NSArray<id<MTLTexture>> *to) {
     for (NSUInteger i = 0; i < from.count; i++) [enc copyFromTexture:from[i] toTexture:to[i]];
     barrier(enc);
@@ -507,7 +631,8 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     for (int i = 0; i < (int)gFluids[0]; i++) {
         const float *e = gFluids.data() + 8 + i * 20;
         float age = e[4], height = e[5], kind = e[6], drops = e[12];
-        bool crown = kind < 1.5f && drops > 0 && height > 0.12f && age < 3;
+        bool ring = gFluids[5] > 0.5f;  // the connected ring needs no drops
+        bool crown = kind < 1.5f && (ring ? gFluids[kind > 0.5f ? 7 : 6] > 0.5f && height > 0.03f : drops > 0 && height > 0.12f) && age < 4;
         // two flights of the highest drop are the longest anything lives; embers and steam take up to 4 s
         if (age > 4) drops = 0;
         if (drops > 0 || crown) draws.push_back({(NSUInteger)i, (NSUInteger)drops, crown});
@@ -526,8 +651,9 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
     [r setArgumentTable:gTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
     for (Draw &d : draws)
         if (d.crown) {
-            [r setRenderPipelineState:gCrownPipe];
-            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:64 * 8 * 6 instanceCount:1 baseInstance:d.event];
+            bool ring = gFluids[5] > 0.5f;
+            [r setRenderPipelineState:ring ? gRingPipe : gCrownPipe];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(ring ? 96 * 16 : 64 * 8) * 6 instanceCount:1 baseInstance:d.event];
         }
     [r setRenderPipelineState:gDropPipe];
     for (Draw &d : draws)
@@ -540,6 +666,40 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
                visibilityOptions:MTL4VisibilityOptionDevice];
     stamp(enc, f, "splashes");
     return enc;
+}
+
+// The parts of the picture that can show glass (from and to, 0-1), so only those look for it. Never too small.
+static void glassOnScreen(const float *u, float *out) {
+    simd_float4x4 viewProj;
+    memcpy(&viewProj, u + 16, 64);
+    simd_float3 eye = simd_make_float3(u[48], u[49], u[50]);
+    simd_float4 *rects = (simd_float4 *)out + 1;
+    const simd_float4 all = simd_make_float4(0, 0, 1, 1);
+    uint32_t n = 0;
+    for (const Box &b : gGlassBoxes) {
+        simd_float3 lo = b.lo - eye - 0.05f, hi = b.hi - eye + 0.05f;
+        if (simd_length(simd_max(simd_max(lo, -hi), 0.0f)) > 64) continue;  // as far as reflectKernel looks
+        simd_float2 from = simd_make_float2(INFINITY, INFINITY), to = -from;
+        int behind = 0;
+        for (int i = 0; i < 8; i++) {
+            simd_float4 c = simd_mul(viewProj, simd_make_float4(i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z, 1));
+            if (c.w < 0.01f) {
+                behind++;
+                continue;
+            }
+            simd_float2 at = c.xy / c.w * 0.5f + 0.5f;
+            from = simd_min(from, at);
+            to = simd_max(to, at);
+        }
+        if (behind == 8) continue;
+        if (behind || n == kGlassMax) {  // reaches past the camera, or too many to list
+            rects[0] = all;
+            n = 1;
+            break;
+        }
+        if (to.x > 0 && to.y > 0 && from.x < 1 && from.y < 1) rects[n++] = simd_make_float4(from, to);
+    }
+    memcpy(out, &n, 4);
 }
 
 #define JNI(name) Java_dev_metalrt_Native_##name
@@ -627,7 +787,7 @@ static bool submitExtra(id<MTL4CommandQueue> queue, NSArray<id<MTLTexture>> *tex
 extern "C" JNIEXPORT jboolean JNICALL JNI(interpolate)(JNIEnv *, jclass, jlong mrContext, jlong colorHandle) {
     @autoreleasepool {
         id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
-        if (!color || !gFinal || gStreak < 2 || color.width != gFinal.width || color.height != gFinal.height ||
+        if (!color || !gFinal || !gInterp || !gMotion[0] || gStreak < 2 || color.width != gFinal.width || color.height != gFinal.height ||
             color.pixelFormat != gFinal.pixelFormat) return false;
         id<MTL4CommandQueue> queue = frameQueueOf(mrContext, color.device);
         if (!queue) return false;
@@ -684,6 +844,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI(release)(JNIEnv *, jclass) {
         gFluids = {};
         gPending = false;
         gColor = gDepth = gOut = gShadow = gMat = gField = gFinal = gInterp = nil;
+        gTiles = nil;
         for (int i = 0; i < 2; i++) gWave[i] = gCount[i] = gMotion[i] = gWorld[i] = gTaa[i] = gBloom[i] = gGeom[i] = gSpecGeom[i] = nil;
         for (int i = 0; i < 3; i++) gLight[i] = gRefl[i] = nil;
         for (int i = 0; i < 4; i++) gSpec[i] = nil;
@@ -717,7 +878,7 @@ extern "C" JNIEXPORT jlong JNICALL JNI(memoryBytes)(JNIEnv *, jclass) {
     return (jlong)info.phys_footprint;
 }
 
-// "name median p95 samples" per line, then clears.
+// "name median p95 p99 samples" per line, then clears.
 extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
     std::lock_guard<std::mutex> lock(gSampleLock);
     std::string out = "size " + std::to_string(gWidth) + "x" + std::to_string(gHeight) + "\n";
@@ -725,7 +886,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
         std::vector<double> &v = p.second;
         std::sort(v.begin(), v.end());
         char line[160];
-        snprintf(line, sizeof(line), "%-24s %9.3f %9.3f %5zu\n", p.first.c_str(), v[v.size() / 2], v[v.size() * 95 / 100], v.size());
+        snprintf(line, sizeof(line), "%-24s %9.3f %9.3f %9.3f %5zu\n", p.first.c_str(), v[v.size() / 2], v[v.size() * 95 / 100],
+                 v[v.size() * 99 / 100], v.size());
         out += line;
     }
     gSamples.clear();
@@ -872,11 +1034,15 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         bool sky = k[K_SKY] > 0.5f && gSkyMap, fog = k[K_FOG] > 0.5f;
         if (!sky) gSkyMs = 0;
         bool camera = k[K_LENS] > 0 || k[K_LENS + 2] > 0 || k[K_LENS + 3] > 0 || k[K_FILM] > 0 || k[K_FILM + 1] > 0 || k[K_GRADE] > 0.5f;
-        bool fresh = resize(color, depth, div, shadowRes, u[111] == 1);  // p10.w: reflection quality
-        bool upscale = u[111] == 2 && u[76] > 0.5f;  // and p2.x: reflections on
+        bool falls = k[K_FALL] > 0 || k[K_FALL + 1] > 0, mirrors = u[76] > 0.5f;  // p2.x: reflections on
+        bool moving = aa == 2 || motion || k[K_LENS + 2] > 0;  // TAA, interpolation and motion blur follow the same motion vectors
+        bool fresh = resize(color, depth, div, shadowRes, u[111] == 1,  // p10.w: reflection quality
+                            {mirrors, moving, aa == 2, (bool)motion, (int)u[73] == 1, camera || falls || motion});
+        bool upscale = u[111] == 2 && mirrors;
         if (upscale) makeScaler(gSpec[0], color.width, color.height);
         upscale = upscale && gScaler;
         u[203] = upscale;  // skyLight.w
+        static bool mirrored = false;
         if (fresh) u[55] = 1;  // prevCamOff.w: drop history
         if (fresh || gStreak == 0) u[INFO] = 1;
         int shadowMode = (int)u[73];  // p1.y
@@ -885,13 +1051,17 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         else if (!gFog[0] || gFog[0].width != fw || gFog[0].height != fh)
             for (int i = 0; i < 2; i++) gFog[i] = makeTexture(MTLPixelFormatRGBA16Float, fw, fh);
 
-        bool falls = k[K_FALL] > 0 || k[K_FALL + 1] > 0, roofed = falls || k[K_SURF] > 0 || k[K_SURF + 1] > 0, roofNew = roofed && !gRoof;
+        bool roofed = falls || k[K_SURF] > 0 || k[K_SURF + 1] > 0, roofNew = roofed && !gRoof;
         if (!roofed) gRoof = nil;
         else if (roofNew) gRoof = makeTexture(MTLPixelFormatRGBA32Float, 128, 128);
+
+        bool still = steady(u);
+        u[212] = still && u[212] > 0.5f ? 0.75f : 0.5f;  // p12.x: share of frames settled light rests
 
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
         // With nothing to build there is nothing to submit there, and no hand-over between the queues to pay for.
         static bool placeholder = false;  // buildEntities has made its empty structure
+        if (gPending && refreshMaterials()) gPending = false;
         bool building = gPending || !gEntityVerts.empty() || !placeholder;
         id<MTLCommandBuffer> build = building ? [gQueue commandBuffer] : nil;
         if (gPending) buildScene(build);
@@ -936,24 +1106,29 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         gHeight = color.height;
 
         static uint64_t frames = 0;
-        if (!gOthers.empty()) gUse = getenv("METALRT_AB_ONLY") ? 1 : (frames++ / 16) % (gOthers.size() + 1);  // only: pictures from the first other shader
+        if (!gOthers.empty()) gUse = getenv("METALRT_AB_ONLY") ? 1 : (frames / 24) % (gOthers.size() + 1), gWarmUp = frames++ % 24 < 8;  // only: pictures from the first other shader
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
-        NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
-            gBloom[1], gMat, entities, before, lights, gCells ]];
+        // just switched on: what the reflection history holds is from before they went off
+        id<MTLTexture> pastSpec = mirrored ? gSpec[old] : gPlain, pastSpecGeom = mirrored ? gSpecGeom[old] : gPlain;
+        mirrored = mirrors;
+        NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gBloom[0],
+            gBloom[1], gMat, entities, before, lights, gCells, gTiles ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
         [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
-        [keep addObjectsFromArray:@[ gSpec[0], gSpec[1], gSpec[2], gSpec[3], gSpecGeom[0], gSpecGeom[1] ]];
-        [keep addObjectsFromArray:@[ gMotion[0], gMotion[1], gWorld[0], gWorld[1], gTaa[0], gTaa[1], gInterp ]];
+        [keep addObjectsFromArray:@[ gWorld[0], gWorld[1] ]];
+        for (id<MTLTexture> t : {gSpec[0], gSpec[1], gSpec[2], gSpec[3], gSpecGeom[0], gSpecGeom[1], gMotion[0], gMotion[1],
+                                 gTaa[0], gTaa[1], gInterp, gShadow, gFinal}) if (t) [keep addObject:t];
         id<MTLTexture> skyMap = sky ? gSkyMap : gPlain, skyView = sky ? gSkyView : gPlain, shade = gCloudShade ?: gPlain;
         id<MTLTexture> cloud = gCloud[gCloudIdx] ?: gPlain, cloudDist = gCloudDist[gCloudIdx] ?: gPlain;
         id<MTLTexture> roof = gRoof ?: gPlain;
-        [keep addObjectsFromArray:@[ gFinal, gPlain, roof, skyMap, skyView, shade, cloud, cloudDist ]];
+        [keep addObjectsFromArray:@[ gPlain, roof, skyMap, skyView, shade, cloud, cloudDist ]];
         if (fog) [keep addObjectsFromArray:@[ gFog[0], gFog[1] ]];
         if (upscale) [keep addObject:gSpecFull];
         [f.resident removeAllAllocations];
         for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
         [f.resident addAllocation:f.constants];
+        [f.resident addAllocation:gQuads];
         [f.resident commit];
         f.keep = @[ keep, gUsed, gAccel, gQuads, gSceneResident, upscale ? gScaler : (id)NSNull.null ];
 
@@ -981,7 +1156,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         run(enc, f, @"resolveKernel", gField, @[]);  // one thread per cell of the light cache
         if (roofed) run(enc, f, @"roofKernel", gRoof, @[ gRoof ], roofNew ? 1 : 0);
         if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
-        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField,
+        run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow ?: gPlain, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField,
             gCount[old], gGeom[old], skyMap, roof ]);
         run(enc, f, @"temporalKernel", gMat,
             @[ gLight[2], gRefl[2], gGeom[cur], gLight[old], gRefl[old], gGeom[old], gLight[cur], gRefl[cur], gCount[old], gCount[cur] ]);
@@ -994,14 +1169,20 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             l = ol;
             r = orf;
         }
-        run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],
-            gGeom[cur], gMat, gWorld[old], gSpec[old], gSpecGeom[old], skyMap, roof ]);
-        bool smoothRefl = reflDenoise && u[76] > 0.5f;  // p2.x: reflections on
-        if (smoothRefl) run(enc, f, @"reflectTemporalKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
-        id<MTLTexture> spec = smoothRefl ? gSpec[cur] : gSpec[2];  // stays unfiltered as next frame's history
+        if (mirrors) {
+            glassOnScreen(u, (float *)((char *)f.constants.contents + kGlassAt));
+            [gTable setAddress:f.constants.gpuAddress + kGlassAt atIndex:2];
+            sortTiles(enc, f, @"reflectTilesKernel", @[ gGeom[cur], gMat, gSpec[2] ], gSpec[2]);
+            runTiles(enc, f, @"reflectClearKernel", 1, gSpec[2], @[ gSpecGeom[cur] ]);
+            runTiles(enc, f, @"reflectKernel", 0, gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],
+            gGeom[cur], gMat, gWorld[old], pastSpec, pastSpecGeom, skyMap, roof ]);
+        }
+        bool smoothRefl = reflDenoise && mirrors;
+        if (smoothRefl) runTiles(enc, f, @"reflectTemporalKernel", 0, gSpec[2], @[ gSpec[2], gSpecGeom[cur], pastSpec, pastSpecGeom, gSpec[cur] ]);
+        id<MTLTexture> spec = smoothRefl ? gSpec[cur] : gSpec[2] ?: gPlain;  // stays unfiltered as next frame's history
         if (denoise > 0 && smoothRefl) {
-            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[cur], gSpecGeom[cur], gSpec[2] ], 1);
-            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[3] ], 2);
+            runTiles(enc, f, @"reflectBlurKernel", 0, gSpec[2], @[ gSpec[cur], gSpecGeom[cur], gSpec[2] ], 1);
+            runTiles(enc, f, @"reflectBlurKernel", 0, gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[3] ], 2);
             spec = gSpec[3];
         }
         if (upscale) {  // MetalFX brings its own encoder: ours ends before it and starts again after
@@ -1023,11 +1204,12 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
         }
         if (fog) run(enc, f, @"fogKernel", gFog[cur], @[ gDepth, gFog[old], gFog[cur], skyMap, shade ]);
-        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur],
+        sortTiles(enc, f, @"compositeTilesKernel", @[ gGeom[cur], gOut ], gOut);
+        NSArray *layers = @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur] ?: gPlain,
             fog ? gFog[cur] : gPlain, shade, cloud, cloudDist, skyView, roof, skyMap,
-            upscale ? gSpecFull : spec ]);
-        // TAA and interpolation both follow the same motion vectors
-        bool moving = aa == 2 || motion || k[K_LENS + 2] > 0;
+            upscale ? gSpecFull : spec ];
+        runTiles(enc, f, @"compositeKernel", 0, gOut, layers);
+        runTiles(enc, f, @"compositeLeanKernel", 1, gOut, layers);
         id<MTLTexture> smooth = camera || falls ? gFinal : gWorld[cur];  // interpolation needs the finished picture in gWorld
         bool usable = moving && !fresh && u[INFO] < 0.5f;
         bool debugInterp = (int)u[DEBUG_VIEW] == 7;
@@ -1041,7 +1223,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         enc = drawSplashes(enc, f, smooth);
         // after anti-aliasing, whose history would smear anything this fast
         if (falls) run(enc, f, @"precipKernel", gFinal, @[ gFinal, gDepth, camera ? gOut : gWorld[cur], roof, skyMap ]);
-        if (camera) run(enc, f, @"cameraKernel", gOut, @[ falls ? gOut : gFinal, gDepth, gMotion[cur], gWorld[cur] ]);
+        if (camera) run(enc, f, @"cameraKernel", gOut, @[ falls ? gOut : gFinal, gDepth, gMotion[cur] ?: gPlain, gWorld[cur] ]);
         gDepthFresh = true;
         if (motion && debugInterp && usable) {  // debug view: show the in-between frame instead
             run(enc, f, @"interpKernel", gOut, @[ gWorld[cur], gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ]);
@@ -1059,13 +1241,14 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
 
         MTL4CommitOptions *options = [MTL4CommitOptions new];
         double committed = now();
+        std::string shaders = variant();
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
             if (gProfile) sample("latency.commit-to-done", now() - committed);  // queueing included
             if (done.error) fprintf(stderr, "MetalRT: %s\n", done.error.localizedDescription.UTF8String);
             gGpuMs = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
             if (gProfile) {
                 static double lastEnd = 0, lastStart = 0;  // seconds, GPU clock
-                sample("total.commit", gGpuMs);
+                sample(shaders + "total.commit", gGpuMs);
                 sample("mem.metal.MB", gDevice.currentAllocatedSize / 1048576.0);  // the whole game's
                 if (lastEnd) sample("gpu.between", (done.GPUStartTime - lastEnd) * 1000), sample("gpu.period", (done.GPUStartTime - lastStart) * 1000);
                 lastEnd = done.GPUEndTime;

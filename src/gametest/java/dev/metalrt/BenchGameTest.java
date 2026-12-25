@@ -72,8 +72,17 @@ public class BenchGameTest implements FabricClientGameTest {
                 context.runOnClient(mc -> mc.options.fullscreen().set(false));
                 return;
             }
+            if ("relight".equals(only)) {
+                buildHall(context, server);
+                relight(context, server);
+                return;
+            }
             if ("smoke".equals(only)) {
                 smoke(context, server);
+                return;
+            }
+            if ("matrix".equals(only)) {
+                matrix(context, server);
                 return;
             }
             context.waitTicks(200);
@@ -107,6 +116,126 @@ public class BenchGameTest implements FabricClientGameTest {
         }
     }
 
+    /**
+     * Every scene and size, METALRT_SECONDS (8) each; METALRT_ROWS is a regex of the ones wanted. Comparable between builds:
+     * same seed, same cameras. METALRT_SHOTS=1 takes pictures instead, with everything that follows the clock held still.
+     */
+    private static void matrix(ClientGameTestContext context, TestServerContext server) {
+        String wool = "white_wool", half = "renderScale=1", big = "renderScale=2";
+        if (System.getenv("METALRT_SHOTS") != null) apply("waveHeight=0 waves=0 caustics=0 cloudAnim=0 windFx=0 fluids=0");
+        context.waitTicks(200);
+        server.runCommand("execute positioned 0 0 14 positioned over world_surface run fill ~-8 ~-1 ~-4 ~8 ~-1 ~8 minecraft:water");
+        server.runCommand("execute positioned 0 0 24 positioned over world_surface run fill ~-6 ~ ~ ~-2 ~5 ~ minecraft:iron_block");
+        server.runCommand("execute positioned 0 0 24 positioned over world_surface run fill ~2 ~ ~ ~6 ~5 ~ minecraft:glass");
+        server.runCommand("execute positioned 0 0 0 positioned over world_surface run tp @a ~ ~9 ~ 0 24");
+        context.waitTicks(500);
+        row(context, "terrain quarter", big);
+        row(context, "terrain half", half);
+        row(context, "terrain full", "renderScale=0");
+        row(context, "terrain defaults", "rays=1 lightBounces=1 denoise=3 temporal=90 shadowQuality=1 reflStrength=100 tonemap=0 lampLimit=64");
+        row(context, "terrain rain", half + " weather=5");
+        row(context, "terrain fog", half + " weather=10");
+        row(context, "terrain taa", half + " aaMode=1");
+        resize(context, 2560, 1600);
+        row(context, "terrain big", big);
+        resize(context, 1708, 960);
+        if (wanted("terrain moving")) {
+            apply(half);
+            moving(context, server, "terrain moving");
+            apply(big);
+        }
+        buildHall(context, server);
+        for (String scene : new String[] { "mirrors", "water", "wool", "stone" }) {
+            String[] from = switch (scene) {
+                case "water" -> new String[] { "iron_block", "gold_block", "polished_andesite", "packed_ice", "red_concrete", "stone",
+                        "red_stained_glass", "prismarine", "glass", "diamond_block", "ice", "copper_block", "obsidian" };
+                case "wool" -> new String[] { "water" };
+                case "stone" -> new String[] { wool };
+                default -> new String[0];
+            };
+            for (String f : from) server.runCommand("fill -16 179 -16 16 193 16 " + (scene.equals("stone") ? "stone" : wool) + " replace " + f);
+            context.waitTicks(100);
+            for (int on = 0; on < 2; on++) row(context, scene + " half refl" + on, half + " reflections=" + on);
+            if (scene.equals("wool") && System.getenv("METALRT_SHOTS") != null && wanted("wool change"))
+                for (String rest : new String[] { "1", "0" }) lampChange(context, server, half + " reflections=0 restLight=" + rest, "wool-change-rest" + rest);
+            resize(context, 2560, 1600);
+            for (int on = 0; on < 2; on++) row(context, scene + " big refl" + on, big + " reflections=" + on);
+            resize(context, 1708, 960);
+        }
+    }
+
+    private static boolean wanted(String row) {
+        String rows = System.getenv("METALRT_ROWS");
+        return rows == null || java.util.regex.Pattern.compile(rows).matcher(row).find();
+    }
+
+    private static void resize(ClientGameTestContext context, int width, int height) {
+        context.getInput().resizeWindow(width, height);
+        context.waitTicks(10);
+    }
+
+    /** Measures with some settings changed, and puts them back. */
+    private static void row(ClientGameTestContext context, String name, String changes) {
+        if (!wanted(name)) return;
+        var was = new java.util.HashMap<String, Integer>();
+        for (String s : changes.split(" ")) was.put(s.split("=")[0], Config.get(s.split("=")[0]));
+        apply(changes);
+        context.waitTicks(changes.contains("weather") ? 400 : 80);  // history needs 32 frames; clouds and puddles longer
+        if (System.getenv("METALRT_SHOTS") != null) context.takeScreenshot(name.replace(' ', '-'));
+        else {
+            context.runOnClient(mc -> Native.profile());
+            seconds(context, () -> { });
+            report(context, name);
+        }
+        was.forEach(Config::set);
+        if (MetalRT.hasFailed()) throw new AssertionError(name + " disabled ray tracing");
+    }
+
+    private static void seconds(ClientGameTestContext context, Runnable everyTick) {
+        String s = System.getenv("METALRT_SECONDS");
+        for (long end = System.nanoTime() + (s == null ? 8 : Long.parseLong(s)) * 1_000_000_000L; System.nanoTime() < end; ) {
+            everyTick.run();
+            context.waitTicks(1);
+        }
+    }
+
+    /** A steady flight that also turns. With METALRT_SHOTS: the picture in mid-flight, then the same view once it has settled. */
+    private static void moving(ClientGameTestContext context, TestServerContext server, String name) {
+        server.runCommand("execute positioned 0 0 0 positioned over world_surface run tp @a ~ ~9 ~-20 0 24");
+        context.waitTicks(200);
+        if (System.getenv("METALRT_SHOTS") == null) {
+            context.runOnClient(mc -> Native.profile());
+            seconds(context, () -> server.runCommand("execute as @a at @s run tp @s ~ ~ ~0.3 ~0.3 ~"));
+            report(context, name);
+            return;
+        }
+        for (int stop = 0; stop < 3; stop++) {
+            for (int i = 0; i < 40; i++) {
+                server.runCommand("execute as @a at @s run tp @s ~ ~ ~0.3 ~0.6 ~");
+                context.waitTicks(1);
+            }
+            context.takeScreenshot("moving-" + stop);
+            context.waitTicks(120);
+            context.takeScreenshot("moving-" + stop + "-settled");
+        }
+    }
+
+    /** A lamp appears in a room whose light has settled, and goes again: pictures of how fast the light follows. */
+    private static void lampChange(ClientGameTestContext context, TestServerContext server, String settings, String name) {
+        apply(settings);
+        for (String block : new String[] { "sea_lantern", "air" }) {
+            context.waitTicks(200);
+            context.takeScreenshot(name + "-" + block + "-before");
+            server.runCommand("setblock 0 184 6 " + block);
+            int at = 0;
+            for (int until : new int[] { 5, 15, 40, 200 }) {
+                context.waitTicks(until - at);
+                at = until;
+                context.takeScreenshot(name + "-" + block + "-" + until);
+            }
+        }
+    }
+
     /** Every switch still renders: none may turn ray tracing off or break the picture. */
     private static void smoke(ClientGameTestContext context, TestServerContext server) {
         buildHall(context, server);
@@ -127,8 +256,25 @@ public class BenchGameTest implements FabricClientGameTest {
         context.waitTicks(60);
         String profile = context.computeOnClient(mc -> Native.profile());
         System.out.println("SMOKE " + profile + "END");
-        // "name median p95 samples": the highest count is what matters
+        // "name median p95 p99 samples": the highest count is what matters
         if (profile.lines().noneMatch(l -> l.startsWith("count.blasBuilt") && Double.parseDouble(l.trim().split("\\s+")[2]) > 0)) throw new AssertionError("the new wall never reached the scene");
+        relight(context, server);
+    }
+
+    /** Lamps switching on change light and colour, not shape: the structures must stay, and the picture must follow. */
+    private static void relight(ClientGameTestContext context, TestServerContext server) {
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp");
+        server.runCommand("tick freeze");  // flowing water changes shape all the time
+        context.waitTicks(80);
+        context.takeScreenshot("relight-off");
+        context.runOnClient(mc -> Native.profile());
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp[lit=true]");
+        context.waitTicks(80);
+        context.takeScreenshot("relight-on");
+        String profile = context.computeOnClient(mc -> Native.profile());
+        server.runCommand("tick unfreeze");
+        System.out.println("RELIGHT " + profile + "END");
+        if (profile.lines().noneMatch(l -> l.startsWith("cpu.refreshMaterials"))) throw new AssertionError("a light change rebuilt the scene");
     }
 
     /** Things falling into a water and a lava pool: one impact each, bigger for heavier and faster, and none left over. */
@@ -145,6 +291,12 @@ public class BenchGameTest implements FabricClientGameTest {
             String pool = x < 0 ? "water" : "lava";
             server.runCommand("tp @a " + x + " 184 -3 0 32");
             if (look) {
+                for (int style : new int[] { 1, 2 }) {
+                    Config.set("splashStyle", style);
+                    drop(context, server, pool + "-ring" + style + "-stone", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
+                    drop(context, server, pool + "-ring" + style + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
+                }
+                Config.set("splashStyle", 0);
                 drop(context, server, pool + "-stone-fast", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
                 drop(context, server, pool + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
                 for (int view : new int[] { 5, 6 }) {
@@ -178,19 +330,22 @@ public class BenchGameTest implements FabricClientGameTest {
         measure(context, "fluids off");
         Config.set("fluids", 1);
         measure(context, "fluids idle");
-        for (int q : new int[] { 0, 2, 3 }) {
+        for (int[] run : new int[][] { { 0, 0 }, { 2, 0 }, { 3, 0 }, { 2, 1 }, { 2, 2 } }) {
+            int q = run[0], style = run[1];
             Config.set("fluidQuality", q);
+            Config.set("splashStyle", style);
             context.waitTicks(20);
             context.runOnClient(mc -> Native.profile());
             for (int i = 0; i < 24; i++) {
                 server.runCommand(String.format(item, (i % 2 == 0 ? -8 + i % 5 : 3 + i % 5) + " 187 " + (2 + i % 7), "0d,-1d,0d", i % 3 == 0 ? "iron_block" : "stone"));
                 context.waitTicks(5);
-                if (i == 14) context.takeScreenshot("fluid-busy-q" + q);
+                if (i == 14) context.takeScreenshot("fluid-busy-q" + q + "-style" + style);
             }
-            report(context, "fluids busy quality " + q);
+            report(context, "fluids busy quality " + q + " style " + style);
             server.runCommand("kill @e[type=item]");
         }
         Config.set("fluidQuality", 2);
+        Config.set("splashStyle", 0);
         Config.set("emergency", 1);
         context.waitTicks(5);
         if (!context.computeOnClient(mc -> Fluids.EVENTS_ALIVE.isEmpty() && !Fluids.replacesSplash()))

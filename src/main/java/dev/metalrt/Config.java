@@ -123,6 +123,7 @@ final class Config {
         toggle("giOn", "Global illumination", true, "Light that bounces between blocks.");
         slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion, 1 stops after one bounce. From 2 on light keeps bouncing, at the same cost.");
         slider("rays", "Rays per pixel", 1, 10, 1, "", "Less noise, slower. Settled parts of the picture need only one.");
+        toggle("restLight", "Rest settled light", false, "Experimental. Traces settled light less often until a nearby block, lamp or the sky changes. New light may show later.");
         slider("gi", "Bounce light strength", 0, 300, 100, "%", "");
         slider("sky", "Sky light strength", 0, 200, 40, "%", "");
         slider("emissive", "Glowing block strength", 0, 300, 100, "%", "Torches, lava, glowstone and so on.");
@@ -173,6 +174,8 @@ final class Config {
         toggle("fluids", "Fluid effects", true, "Everything in this and the next two tabs.");
         choice("fluidQuality", "Simulation quality", 2, "Droplets, simultaneous impacts and range. Custom uses the particle slider.",
                 "Low", "Medium", "High", "Ultra", "Custom");
+        choice("splashStyle", "Splash style", 0, "Droplets, one connected ring of fluid that rises and falls back, or both.",
+                "Droplets", "Ring", "Both");
         slider("fluidParticles", "Maximum particles", 128, 8192, 3000, "", "Used by Custom quality only.");
         toggle("fluidLod", "Distance-based quality", true, "Fewer droplets for splashes further away.");
         slider("fluidMass", "Object mass", 25, 400, 100, "%", "Masses are estimates from type, size and material.");

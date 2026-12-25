@@ -10,6 +10,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 
@@ -86,7 +87,8 @@ final class Cinematic {
         // view bobbing moves the eye inside the matrix
         var eye = new Matrix4f(viewProj).invert().transform(new Vector4f(0, 0, 1, 0));
         viewProj.translate(eye.x / eye.w, eye.y / eye.w, eye.z / eye.w);
-        double x = camera.pos.x, y = camera.pos.y, z = camera.pos.z;
+        // rays start at that eye, so what falls and lies must be placed from it too, or it sways as you walk
+        double x = camera.pos.x + eye.x / eye.w, y = camera.pos.y + eye.y / eye.w, z = camera.pos.z + eye.z / eye.w;
         BlockPos at = BlockPos.containing(x, y, z);
         // caves and houses hold no mist lit by the sky
         outdoors += (level.getBrightness(LightLayer.SKY, at) / 15f - outdoors) * ease;
@@ -158,7 +160,7 @@ final class Cinematic {
         if (kinds == null || frame % 32 == 0 || cut || Math.floorDiv((int) Math.floor(x), 16) != kindX || Math.floorDiv((int) Math.floor(z), 16) != kindZ) {
             kindX = Math.floorDiv((int) Math.floor(x), 16);
             kindZ = Math.floorDiv((int) Math.floor(z), 16);
-            kinds = weather.kinds(camera.pos);
+            kinds = weather.kinds(new Vec3(x, y, z));  // the same eye that picked kindX and kindZ
         }
         for (int bits : kinds) buffer.putInt(bits);
 
