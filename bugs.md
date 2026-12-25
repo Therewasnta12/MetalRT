@@ -1,0 +1,15 @@
+- Flowers, plants, and sugar cane doesnt have shadows
+- laggy and slow sometimes in full screen (mostly due to metalrender)
+- Effects take some time to load in
+- at high y levels the RT breaks and flashs
+- water effects arnt loading in at one in a specific area
+- water texutre for flowing water down hill needs a rework
+- Grass doesnt have a shadow
+- Ray tracing effects futher away from players dont show
+- Blocks keep bugging in and out when the player is moving or turning around, and TAA effects dont see mto be working
+- Colour beanth the block and be seen when the play moves around and it also jiggles
+- Shading on stairs loves to break
+- Leaves ar every broken and makes the logs benath the leaves look terriable
+- Water effect dont show well when a leaf or leaves are in the way
+- Clouds arnt moving
+- Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole 
