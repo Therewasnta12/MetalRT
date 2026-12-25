@@ -485,7 +485,7 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
         }
         float step = exp(-sigma * dt);
         // shafts read as light against dark: shaded air keeps only part of the sky's light
-        light += left * (1 - step) * (sun * vis * 1.6 + around * mix(0.45, 0.8, vis));
+        light += left * (1 - step) * (sun * vis * (1.6 - 1.2 * k.weather.x) + around * mix(0.45 + 0.3 * k.weather.x, 0.8, vis));
         left *= step;
     }
     float4 now = float4(light, left);

@@ -139,7 +139,7 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
     table.maxBufferBindCount = 9;
-    table.maxTextureBindCount = 17;
+    table.maxTextureBindCount = 18;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
@@ -813,7 +813,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         }
         if (fog) run(enc, f, @"fogKernel", gFog[cur], @[ gDepth, gFog[old], gFog[cur], skyMap, shade ]);
         run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur],
-            fog ? gFog[cur] : gPlain, shade, cloud, cloudDist, skyView, roof ]);
+            fog ? gFog[cur] : gPlain, shade, cloud, cloudDist, skyView, roof, skyMap ]);
         // TAA and interpolation both follow the same motion vectors
         bool moving = aa == 2 || motion || k[K_LENS + 2] > 0;
         id<MTLTexture> smooth = camera || falls ? gFinal : gWorld[cur];  // interpolation needs the finished picture in gWorld

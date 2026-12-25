@@ -1380,7 +1380,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> clouds [[texture(13)]],
                             texture2d<float, access::sample> cloudDist [[texture(14)]],
                             texture2d<float, access::sample> skyView [[texture(15)]],
-                            texture2d<float, access::read> roof [[texture(16)]],
+                            texture2d<float, access::read> roof [[texture(16)]], texture2d<float, access::sample> skyMap [[texture(17)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1676,6 +1676,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             // air between here and there takes on the sky's colour; the last blocks of the world vanish into it
             float left = exp(-dist * k.haze.y) * (1 - smoothstep(0.72, 0.98, dist / k.haze.z));
             float3 behind = filmic(skyView.sample(panorama, skyUv(look)).rgb);
+            // under a closed sky that is the colour of the clouds, not the blue above them
+            behind = mix(behind, skyMap.sample(panorama, skyUv(normalize(float3(look.x, max(look.y, 0.03), look.z)))).rgb, saturate(k.weather.x * 1.4));
             lin = mix(behind, lin, left);
         }
         if (k.fog.x > 0.5) {  // quarter size: take the texels lying at this depth

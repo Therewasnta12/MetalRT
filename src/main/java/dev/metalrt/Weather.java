@@ -22,7 +22,7 @@ public final class Weather {
         LIGHT_RAIN(0.85f, 0.65f, 0, 0.35f, 0, 0.1f, 0.2f, 4), HEAVY_RAIN(1, 0.95f, 0.2f, 0.85f, 0, 0.3f, 0.3f, 8),
         THUNDERSTORM(1, 1, 1, 1, 0, 0.3f, 0.2f, 12), LIGHT_SNOW(0.85f, 0.6f, 0, 0, 0.25f, 0.1f, 0.1f, 2),
         HEAVY_SNOW(1, 0.8f, 0, 0, 0.7f, 0.5f, 0, 5), BLIZZARD(1, 0.95f, 0.1f, 0, 1, 1, 0, 16),
-        FOG(0.95f, 0.6f, 0, 0, 0, 1, 0.4f, 0.8f), MIST(0.35f, 0.1f, 0, 0, 0, 0.05f, 1, 1);
+        FOG(1, 0.85f, 0, 0, 0, 1, 0.4f, 0.8f), MIST(0.35f, 0.1f, 0, 0, 0, 0.05f, 1, 1);
 
         final float[] values;
 
@@ -55,7 +55,7 @@ public final class Weather {
     private final Random random = new Random();
     private ClientLevel level;
     private LightningBolt seen;
-    private float untilStrike = 8;
+    float untilStrike = 8;
     private volatile int dayMinutes = 20;
 
     static boolean forced() {
@@ -105,7 +105,7 @@ public final class Weather {
         // vanilla already darkens for its own rain
         float extra = overworld && Config.on("atmosphere") ? Math.max(0, dull - level.getRainLevel(partialTick)) : 0;
         skyLight = 1 - 0.35f * extra;
-        grey = dull;
+        grey = overworld && Config.on("atmosphere") ? dull : 0;
     }
 
     private float[] target(ClientLevel level, double minutes) {
@@ -114,7 +114,8 @@ public final class Weather {
             if (level.getThunderLevel(1) > 0.5f) return blend(State.THUNDERSTORM, State.BLIZZARD);
             return noise(minutes * 0.4, 17) > 0 ? blend(State.HEAVY_RAIN, State.HEAVY_SNOW) : blend(State.LIGHT_RAIN, State.LIGHT_SNOW);
         }
-        double n = noise(minutes * 0.13, 23), morning = Math.cos((level.getOverworldClockTime() % 24000 - 23500) / 24000.0 * Math.PI * 2);
+        // 36: a new world starts partly cloudy, not in the grey
+        double n = noise(36 + minutes * 0.13, 23), morning = Math.cos((level.getOverworldClockTime() % 24000 - 23500) / 24000.0 * Math.PI * 2);
         if (morning > 0.92 && noise(minutes * 0.05, 29) > 0.1) return n > 0.25 ? State.FOG.values : State.MIST.values;
         return n < -0.25 ? State.CLEAR.values : n < 0.4 ? State.PARTLY.values : State.OVERCAST.values;
     }
@@ -135,10 +136,12 @@ public final class Weather {
         boolean cold = biome.coldEnoughToSnow(BlockPos.containing(eye), level.getSeaLevel());
         if (forced() && snow > 0) snowEverywhere = true;
         float melting = snowEverywhere && !cold ? 0.012f + 0.03f * sun : 0.0015f * sun;
-        if (snow > 0) snowCover += dt * snow / 45;
+        // left over from a chosen snowfall in a warm place: it melts even though vanilla rains
+        boolean stray = snowEverywhere && !cold && !forced();
+        if (snow > 0 && !stray) snowCover += dt * snow / 45;
         else snowCover -= dt * melting * (rain > 0 && !cold ? 3 : 1);
         snowCover = Config.on("snowCover") ? Math.clamp(snowCover, 0, 1) : 0;
-        if (snowCover == 0 && snow == 0) snowEverywhere = false;
+        if (snowCover == 0 && (snow == 0 || stray)) snowEverywhere = false;
         if (rain > 0) wet += dt * (0.02f + rain / 14);
         else wet += dt * (snowEverywhere && snowCover > 0 && snow == 0 ? 0.03f : -0.012f - 0.03f * sun);  // thaw wets the ground
         wet = Config.on("wet") ? Math.clamp(wet, 0, rain > 0 ? Math.min(1, 0.45f + rain) : 1) : 0;
@@ -198,6 +201,7 @@ public final class Weather {
     /** The clock's speed is saved with the world, so a closing world gets Minecraft's own back. */
     void restoreClock(MinecraftServer server) {
         if (dayMinutes != 20) pace(server, 20);
+        dayMinutes = 20;  // the next world is told afresh
     }
 
     private static void pace(MinecraftServer server, int minutes) {

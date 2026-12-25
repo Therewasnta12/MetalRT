@@ -128,7 +128,7 @@ final class Cinematic {
         put(dull, weather.storm, weather.flash, 0);
         put(Math.clamp((-0.05f - sy) / 0.2f, 0, 1), (float) Math.cos(sunAt), (float) Math.sin(sunAt), moonSide);
         // thickest while the sun is low, as in the morning
-        float mist = 0.0011f * Config.pct("fogDensity") * outdoors * (1 + 2.5f * weather.rain + 3 * weather.snow + 40 * weather.fog + 16 * weather.mist
+        float mist = 0.0011f * Config.pct("fogDensity") * outdoors * (1 + 2.5f * weather.rain + 3 * weather.snow + 26 * weather.fog + 16 * weather.mist
                 + Math.max(0, 1 - Math.abs(sy) / 0.25f));
         put(Config.on("fog") && openAir && mist > 1e-5f ? 1 : 0, mist, Config.get("fogHeight") * (1 + 2 * weather.fog - 0.6f * weather.mist), new int[] {8, 14, 24, 40}[Config.get("fogQuality")]);
         boolean aerial = Config.on("aerial");
@@ -147,8 +147,8 @@ final class Cinematic {
         fall(rained, dt, 0.7f, RAIN_FALL);
         fall(snowed, dt, 1, SNOW_FALL);
         put(overworld ? weather.wet : 0, overworld ? weather.snowCover : 0, !Weather.forced() ? 0 : weather.rain > 0 ? 1 : weather.snow > 0 ? 2 : 0, weather.snowEverywhere ? 1 : 0);
-        falling = overworld && openAir && (weather.rain > 0 || weather.snow > 0);
-        put(falling ? weather.rain : 0, falling ? weather.snow : 0, new int[] {6, 10, 14, 20}[Config.get("precipQuality")], 0);
+        falling = overworld && (weather.rain > 0 || weather.snow > 0);
+        put(openAir ? weather.rain : 0, openAir ? weather.snow : 0, new int[] {6, 10, 14, 20}[Config.get("precipQuality")], 0);
         put(rained, x, y, z);
         put(snowed, x, y, z);
         put(weather.windX, weather.windZ, RAIN_FALL, SNOW_FALL);

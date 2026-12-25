@@ -29,13 +29,14 @@ public class CineGameTest implements FabricClientGameTest {
         apply("atmosphere=1 clouds=1 cloudQuality=1 fog=1 fogQuality=1 cloudShadows=1 fogShafts=1");
         context.getInput().resizeWindow(1280, 720);
         context.runOnClient(mc -> mc.options.renderDistance().set(8));
+        net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave save = null;
         try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false)
                 .adjustSettings(s -> s.setSeed("8675309")).create()) {
             var server = world.getServer();
             if (mode.equals("weather")) {
                 weather(context, server);
-                return;
-            }
+                save = world.getWorldSave();
+            } else {
             run(server, "gamemode spectator @a", "gamerule minecraft:advance_time false", "gamerule minecraft:advance_weather false",
                     "weather clear", "time set 6000", "tp @a 0 110 0 0 25");
             context.waitTicks(150);
@@ -52,7 +53,9 @@ public class CineGameTest implements FabricClientGameTest {
                 case "time" -> time(context, server);
                 default -> throw new IllegalArgumentException(mode);
             }
+            }
         }
+        if (save != null) reopened(context, save);
     }
 
     /** Every weather in a yard with a roof, a wall, a pool and lamps; then what each switch saves, and Emergency mode. */
@@ -81,6 +84,13 @@ public class CineGameTest implements FabricClientGameTest {
         }
         Config.set("weather", 6);
         context.waitTicks(30);
+        // a chosen storm throws its own lightning
+        context.runOnClient(mc -> MetalRT.weather().untilStrike = 0);
+        context.waitTicks(2);
+        check(context.computeOnClient(mc -> {
+            for (var e : mc.level.entitiesForRendering()) if (e instanceof net.minecraft.world.entity.LightningBolt) return MetalRT.weather().flash > 0;
+            return false;
+        }));
         context.runOnClient(mc -> {
             MetalRT.weather().strike = mc.player.position().add(-12, -4, 40);
             MetalRT.weather().flash = 1;
@@ -137,13 +147,26 @@ public class CineGameTest implements FabricClientGameTest {
         Config.set("dayLength", 5);
         run(server, "gamerule minecraft:advance_time true");
         context.waitTicks(10);
+        check(Math.abs(pace(context, server) - 160) < 30);
+    }
+
+    /** The speed of the clock is saved with a world: ours must come back on joining and be gone once switched off. */
+    private static void reopened(ClientGameTestContext context, net.fabricmc.fabric.api.client.gametest.v1.world.TestWorldSave save) {
+        for (int minutes : new int[] { 5, 20 }) {
+            Config.set("dayLength", minutes);
+            try (TestSingleplayerContext world = save.open()) {
+                context.waitTicks(20);
+                check(Math.abs(pace(context, world.getServer()) - 40 * 20 / minutes) < 30);
+            }
+        }
+    }
+
+    private static long pace(ClientGameTestContext context, TestServerContext server) {
         long before = server.computeOnServer(s -> s.overworld().getOverworldClockTime());
         context.waitTicks(40);
         long passed = server.computeOnServer(s -> s.overworld().getOverworldClockTime()) - before;
-        MetalRT.LOG.info("CINE clock: {} in 40 ticks, melting from {}", passed, MetalRT.weather().snowCover);
-        check(passed > 130 && passed < 200);
-        Config.set("dayLength", 20);
-        context.waitTicks(5);
+        MetalRT.LOG.info("CINE clock: {} in 40 ticks", passed);
+        return passed;
     }
 
     private static void scenes(ClientGameTestContext context, TestServerContext server) {
