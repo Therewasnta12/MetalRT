@@ -72,6 +72,11 @@ public class BenchGameTest implements FabricClientGameTest {
                 context.runOnClient(mc -> mc.options.fullscreen().set(false));
                 return;
             }
+            if ("relight".equals(only)) {
+                buildHall(context, server);
+                relight(context, server);
+                return;
+            }
             if ("smoke".equals(only)) {
                 smoke(context, server);
                 return;
@@ -122,6 +127,23 @@ public class BenchGameTest implements FabricClientGameTest {
         System.out.println("SMOKE " + profile + "END");
         // "name median p95 samples": the highest count is what matters
         if (profile.lines().noneMatch(l -> l.startsWith("count.blasBuilt") && Double.parseDouble(l.trim().split("\\s+")[2]) > 0)) throw new AssertionError("the new wall never reached the scene");
+        relight(context, server);
+    }
+
+    /** Lamps switching on change light and colour, not shape: the structures must stay, and the picture must follow. */
+    private static void relight(ClientGameTestContext context, TestServerContext server) {
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp");
+        server.runCommand("tick freeze");  // flowing water changes shape all the time
+        context.waitTicks(80);
+        context.takeScreenshot("relight-off");
+        context.runOnClient(mc -> Native.profile());
+        server.runCommand("fill -2 181 -4 2 183 -4 redstone_lamp[lit=true]");
+        context.waitTicks(80);
+        context.takeScreenshot("relight-on");
+        String profile = context.computeOnClient(mc -> Native.profile());
+        server.runCommand("tick unfreeze");
+        System.out.println("RELIGHT " + profile + "END");
+        if (profile.lines().noneMatch(l -> l.startsWith("cpu.refreshMaterials"))) throw new AssertionError("a light change rebuilt the scene");
     }
 
     /** Things falling into a water and a lava pool: one impact each, bigger for heavier and faster, and none left over. */
