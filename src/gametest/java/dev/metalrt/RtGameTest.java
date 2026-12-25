@@ -15,6 +15,7 @@ public class RtGameTest implements FabricClientGameTest {
         Config.set("temporal", 97);
         Config.set("denoise", 5);
         Config.set("tonemap", 1);
+        Config.set("reflStrength", 100);
         try (TestSingleplayerContext world = context.worldBuilder().create()) {
             var server = world.getServer();
             server.runCommand("gamemode spectator @a");
@@ -46,6 +47,8 @@ public class RtGameTest implements FabricClientGameTest {
                     "fill 0 -61 1 3 -61 5 minecraft:oak_planks",
                     "fill 4 -61 1 7 -61 5 minecraft:iron_block",
                     "setblock 9 -60 3 minecraft:anvil",
+                    "fill 13 -60 4 15 -58 4 minecraft:glass",
+                    "fill 13 -60 0 15 -59 0 minecraft:red_wool",
                     "fill 8 -61 1 12 -61 5 minecraft:stone",
                     // a closed room with one light, for reflections in the dark
                     "fill 20 -61 0 30 -56 10 minecraft:deepslate hollow",
@@ -67,6 +70,8 @@ public class RtGameTest implements FabricClientGameTest {
             context.takeScreenshot("materials-just-moved");
             server.runCommand("tp @a 22 -58 2 -60 20");
             views(context, "dark-room");
+            server.runCommand("tp @a 11 -59 1 -40 5");
+            views(context, "glass");
             server.runCommand("time set 18000");
             server.runCommand("tp @a 0 -57 -4 0 24");
             views(context, "night");
@@ -83,6 +88,15 @@ public class RtGameTest implements FabricClientGameTest {
         Config.set("enabled", 1);
         context.waitTicks(60);
         shot(context, name + "-on");
+        // the same frame without reflections, and at the strength of an older saved setting
+        Config.set("reflections", 0);
+        context.waitTicks(30);
+        shot(context, name + "-norefl");
+        Config.set("reflections", 1);
+        Config.set("reflStrength", 164);
+        context.waitTicks(30);
+        shot(context, name + "-s164");
+        Config.set("reflStrength", 100);
         Config.set("debug", 4);
         shot(context, name + "-refl");
         Config.set("debug", 3);
