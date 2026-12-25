@@ -37,8 +37,71 @@ public class AcousticGameTest implements FabricClientGameTest {
             check(Acoustics.rt60 < roomTime, "open ground rings less than a room");
             report("open ground");
 
-            Config.set("acoustics", 0);
+            // a block broken in an open floor must not be muffled by the floor itself
+            server.runCommand("fill -12 -61 -12 12 -61 12 minecraft:stone");
             context.waitTicks(20);
+            play(context, server, "6.5 -60.5 0.5");
+            check(Acoustics.nearestGain > 0.8f, "floor block sound is clear, gain " + Acoustics.nearestGain);
+
+            server.runCommand("fill -5 -61 -5 5 -54 5 minecraft:white_wool hollow");
+            context.waitTicks(60);
+            play(context, server, "3 -59 3");
+            check(Acoustics.rt60 < roomTime * 0.5f, "a wool room is dead next to a stone one");
+            report("wool room");
+
+            // a wall with a doorway; the listener moving behind it must change the filter
+            server.runCommand("fill -5 -61 -5 5 -54 5 minecraft:stone hollow");
+            server.runCommand("fill 2 -60 -4 2 -55 4 minecraft:stone");
+            server.runCommand("setblock 2 -60 0 minecraft:oak_door[half=lower,facing=east,open=true]");
+            server.runCommand("setblock 2 -59 0 minecraft:oak_door[half=upper,facing=east,open=true]");
+            context.waitTicks(40);
+            play(context, server, "4.5 -59 0.5");
+            float open = Acoustics.nearestGain;
+            server.runCommand("setblock 2 -60 0 minecraft:oak_door[half=lower,facing=east,open=false]");
+            server.runCommand("setblock 2 -59 0 minecraft:oak_door[half=upper,facing=east,open=false]");
+            context.waitTicks(40);
+            float closed = Acoustics.nearestGain;
+            check(closed < open * 0.8f, "closing the door muffles: open " + open + " closed " + closed);
+            server.runCommand("tp @a -3.5 -59 -3.5 0 0");
+            context.waitTicks(40);
+            check(Acoustics.nearestGain != closed, "moving changes the filter");
+
+            server.runCommand("fill -4 -60 -4 1 -55 4 minecraft:water");
+            server.runCommand("tp @a -1.5 -59 0.5 0 0");
+            context.waitTicks(40);
+            play(context, server, "0.5 -58 0.5");
+            check(Acoustics.nearestHf < 0.2f, "underwater loses the highs, gainHF " + Acoustics.nearestHf);
+            server.runCommand("fill -4 -60 -4 1 -55 4 minecraft:air");
+
+            // many sources at the highest quality, ray traced graphics on, blocks changing
+            Config.set("acQuality", 2);
+            context.waitTicks(20);
+            server.runCommand("stopsound @a");
+            for (int i = 0; i < 40; i++)
+                server.runCommand("playsound minecraft:entity.ender_dragon.death hostile @a " + (i % 8 - 4) + " -59 "
+                        + (i / 8 - 2) + " 4");
+            for (int i = 0; i < 6; i++) {
+                server.runCommand("fill -2 -60 -2 -2 -57 2 minecraft:" + (i % 2 == 0 ? "stone" : "air"));
+                context.waitTicks(10);
+            }
+            check(Config.on("enabled") && Acoustics.sources >= 32, "many sources traced: " + Acoustics.sources);
+            report("40 sounds, high quality");
+            Config.set("acQuality", 1);
+
+            // switching Directional Audio reloads the sound engine from inside its own tick
+            boolean[] before = new boolean[1];
+            context.runOnClient(mc -> before[0] = mc.options.directionalAudio().get());
+            Config.set("acSpatial", before[0] ? 2 : 1);
+            context.waitTicks(60);
+            play(context, server, "3 -59 3");
+            check(Acoustics.sources >= 1, "still tracing after the sound reload");
+
+            Config.set("acoustics", 0);
+            context.waitTicks(60);
+            boolean[] after = new boolean[1];
+            context.runOnClient(mc -> after[0] = mc.options.directionalAudio().get());
+            check(after[0] == before[0], "Directional Audio is given back");
+            Config.set("acSpatial", 0);
             check(Acoustics.passes == 0, "switching off removes the filters");
             check(Acoustics.errors == 0, "no OpenAL errors");
         } finally {

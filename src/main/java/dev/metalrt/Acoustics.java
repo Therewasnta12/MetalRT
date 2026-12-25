@@ -47,11 +47,12 @@ public final class Acoustics {
     private static List<AcousticSource> traced = List.of();
     private static Vec3 listener = Vec3.ZERO;
     private static boolean underwater;
-    private static float roomSend; // typical reflected level, for sounds that have not been traced yet
+    private static float roomSend; // reflected level at the listener, for sounds that have not been traced yet
+    private static Boolean vanillaDirectional; // what Directional Audio was before we changed it
     private static final float[] room = new float[6], sentRoom = new float[6];
 
     // last pass, for the game test
-    static volatile float gpuMillis, rt60, openness;
+    static volatile float gpuMillis, rt60, openness, nearestGain, nearestHf;
     static volatile int sources, occluded, passes, errors;
 
     private static ByteBuffer direct(int bytes) {
@@ -76,15 +77,17 @@ public final class Acoustics {
     /** Client thread, every tick: read the world, then hand over to the sound thread. */
     public static void tick(ChannelAccess channels, ListenerTransform ears) {
         boolean on = Config.on("acoustics");
-        if (on ? !start() : !ready) return;
         Minecraft mc = Minecraft.getInstance();
+        applySpatial(mc, on ? Config.get("acSpatial") : 0);
+        if (on ? !start() : !ready) return;
         var level = on ? mc.level : null;
         GRID.tick(level, ears.position());
         if (!on && !applied) return; // switched off and already cleaned up
-        if (on) applySpatial(mc);
         boolean wet = level != null
                 && level.getFluidState(BlockPos.containing(ears.position())).is(FluidTags.WATER);
-        if (++ticks % INTERVAL[Config.get("acQuality")] != 0 && level != null) return;
+        // a heavy pass runs less often: keep tracing near a tenth of GPU time, the renderer needs the rest
+        int interval = Math.max(INTERVAL[Config.get("acQuality")], (int) Math.ceil(gpuMillis / 6));
+        if (++ticks % interval != 0 && level != null) return;
         channels.executeOnChannels(stream -> {
             listener = ears.position();
             underwater = wet;
@@ -98,17 +101,25 @@ public final class Acoustics {
         });
     }
 
-    private static void applySpatial(Minecraft mc) {
-        int mode = Config.get("acSpatial"); // 0 leaves Minecraft's own Directional Audio option alone
-        if (mode == 0) return;
-        boolean hrtf = mode == 1;
-        if (mc.options.directionalAudio().get() != hrtf) mc.options.directionalAudio().set(hrtf);
+    /** Mode 0 leaves Minecraft's Directional Audio option alone, and gives it back if we had changed it. */
+    private static void applySpatial(Minecraft mc, int mode) {
+        var option = mc.options.directionalAudio();
+        if (mode == 0) {
+            if (vanillaDirectional == null) return;
+            boolean before = vanillaDirectional;
+            vanillaDirectional = null;
+            if (option.get() != before) option.set(before);
+        } else if (option.get() != (mode == 1)) {
+            if (vanillaDirectional == null) vanillaDirectional = option.get();
+            option.set(mode == 1);
+        }
     }
 
     /** Sound reload or device change: the old filters and slot died with the old context. */
     public static void forget() {
         context = 0;
         applied = false;
+        passes = 0;
     }
 
     private static boolean openal() {
@@ -171,9 +182,10 @@ public final class Acoustics {
         params.clear();
         position(grid, listener);
         int bounces = Config.get("acBounces");
-        params.putInt(RAYS[Config.get("acQuality")]).putInt(bounces).putInt(count)
+        params.putInt(RAYS[Config.get("acQuality")]).putInt(bounces).putInt(count + 1)
                 .putInt(new int[] { 0, Math.min(2, bounces), bounces }[Config.get("acReflections")]);
-        for (AcousticSource s : next) position(grid, s.metalrt$position());
+        position(grid, listener);
+        for (AcousticSource s : next) position(grid, grid.open(s.metalrt$position(), listener));
         params.position(32 + MAX_SOURCES * 16);
         AcousticMaterials.write(params, Config.on("acMaterials"));
 
@@ -202,7 +214,7 @@ public final class Acoustics {
         float[] absorb = { result(2), result(3), result(4) };
         float firstHit = result(5);
         gpuMillis = result(6);
-        int count = Math.min((int) result(7), traced.size());
+        int count = Math.min((int) result(7) - 1, traced.size());
         openness = open;
 
         boolean reverbOn = Config.on("acReverb");
@@ -221,25 +233,31 @@ public final class Acoustics {
         for (int i = 0; i < wanted.length; i++) room[i] += (wanted[i] - room[i]) * (sentRoom[0] < 0 ? 1 : 0.35f);
         updateReverb(Math.clamp(1 - absorb[2], 0.05f, 1));
 
+        roomSend = reverbOn ? send(HEADER) : 0;
         int blocked = 0;
-        float sendSum = 0;
         for (int i = 0; i < count; i++) {
             AcousticSource source = traced.get(i);
             if (!live.contains(source)) continue; // finished while the GPU was working
-            int at = HEADER + i * PER_SOURCE;
+            int at = HEADER + (i + 1) * PER_SOURCE;
             float low = result(at), mid = result(at + 1), high = result(at + 2);
             if (result(at + 3) < 0.5f) blocked++;
             if (!Config.on("acOcclusion")) low = mid = high = 1;
-            float eLow = result(at + 4) + result(at + 8), eMid = result(at + 5) + result(at + 9),
-                    eHigh = result(at + 6) + result(at + 10);
-            float send = reverbOn ? (float) Math.min(Math.sqrt(Math.max(eLow, eMid)) * 1.2, 1) : 0;
-            sendSum += send;
-            set(source, low, mid, high, send, eMid > 1e-6f ? Math.clamp(eHigh / eMid, 0, 1) : 0, 0.6f);
+            float eMid = result(at + 5) + result(at + 9), eHigh = result(at + 6) + result(at + 10);
+            set(source, low, mid, high, reverbOn ? send(at) : 0,
+                    eMid > 1e-6f ? Math.clamp(eHigh / eMid, 0, 1) : 0, 0.6f);
+            if (i == 0) {
+                nearestGain = source.metalrt$filter()[0];
+                nearestHf = source.metalrt$filter()[1];
+            }
         }
-        if (count > 0) roomSend = sendSum / count;
         sources = count;
         occluded = blocked;
         passes++;
+    }
+
+    private static float send(int at) {
+        float low = result(at + 4) + result(at + 8), mid = result(at + 5) + result(at + 9);
+        return (float) Math.min(Math.sqrt(Math.max(low, mid)) * 1.2, 1);
     }
 
     private static void updateReverb(float reflectedHigh) {
@@ -309,20 +327,24 @@ public final class Acoustics {
         if (!ready || at == null || grid == null || !Config.on("acoustics") || !openal()) return;
         float[] gain = { 1, 1, 1 };
         if (Config.on("acOcclusion")) {
+            at = grid.open(at, listener);
             Vec3 ray = at.subtract(listener);
-            int steps = (int) Math.min(ray.length() * 4, 400), last = -1;
+            double manhattan = (Math.abs(ray.x) + Math.abs(ray.y) + Math.abs(ray.z)) / ray.length();
+            double stride = ray.length() / Math.max(1, Math.min((int) (ray.length() * 4), 400));
+            int steps = (int) Math.min(ray.length() * 4, 400);
             float[] db = new float[3];
             for (int i = 1; i < steps; i++) {
                 Vec3 p = listener.add(ray.scale(i / (double) steps));
                 int x = (int) Math.floor(p.x) - grid.originX(), y = (int) Math.floor(p.y) - grid.originY(),
                         z = (int) Math.floor(p.z) - grid.originZ();
                 int cell = x + AcousticGrid.X * (z + AcousticGrid.Z * y);
-                if (cell == last) continue;
-                last = cell;
-                int material = grid.material(x, y, z);
+                int voxel = grid.voxel(x, y, z), material = voxel & 15;
                 if (material == AcousticMaterials.AIR || material == AcousticMaterials.WATER
                         || p.distanceToSqr(at) < 0.8 || p.distanceToSqr(listener) < 0.8) continue;
-                for (int b = 0; b < 3; b++) db[b] += AcousticMaterials.loss(material, b);
+                // loss per block travelled, scaled by how much of this block is in the way, as the kernel does
+                double covered = (Math.abs(ray.x) * (voxel >> 4 & 15) + Math.abs(ray.y) * (voxel >> 8 & 15)
+                        + Math.abs(ray.z) * (voxel >> 12)) / (15 * manhattan * ray.length());
+                for (int b = 0; b < 3; b++) db[b] += (float) (AcousticMaterials.loss(material, b) * stride * covered);
             }
             for (int b = 0; b < 3; b++) gain[b] = (float) Math.pow(10, -db[b] / 20);
         }

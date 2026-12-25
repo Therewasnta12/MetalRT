@@ -83,6 +83,16 @@ int main(int argc, char **argv) {
         CHECK(out[1] < 0.01f);
         CHECK(source(0)[1] > 0.99f);
 
+        float previous = 0;
+        for (int bounces : {2, 8, 16}) {
+            params.bounces = params.connectBounces = bounces;
+            run();
+            printf("%2d bounces        send %.3f\n", bounces, send(0));
+            CHECK(send(0) > previous);
+            previous = send(0);
+        }
+        params.bounces = params.connectBounces = 8;
+
         room(20, 16, STONE);
         run();
         float caveTime = rt60();

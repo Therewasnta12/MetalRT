@@ -2,6 +2,7 @@ package dev.metalrt;
 
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -25,9 +26,38 @@ final class AcousticGrid {
     private static final int SX = X / 16, SY = Y / 16, SZ = Z / 16;
 
     record Snapshot(ByteBuffer voxels, int originX, int originY, int originZ, int version) {
-        int material(int x, int y, int z) {
+        /** Grid coordinates; see AcousticMaterials.voxel for the bits. */
+        int voxel(int x, int y, int z) {
             if (x < 0 || y < 0 || z < 0 || x >= X || y >= Y || z >= Z) return 0;
-            return voxels.getShort((x + X * (z + Z * y)) * 2) & 15;
+            return voxels.getShort((x + X * (z + Z * y)) * 2) & 0xFFFF;
+        }
+
+        private boolean solid(int x, int y, int z) {
+            int v = voxel(x, y, z), m = v & 15;
+            // roughly a full block: at least half covered along every axis
+            return m != 0 && m != AcousticMaterials.WATER && (v >> 4 & 15) > 7 && (v >> 8 & 15) > 7 && (v >> 12) > 7;
+        }
+
+        /**
+         * Break, place and hit sounds sit in the middle of their block, which would make the neighbouring floor or
+         * wall muffle them. Move those just out of the open face that points most towards the listener.
+         */
+        Vec3 open(Vec3 at, Vec3 listener) {
+            int x = (int) Math.floor(at.x) - originX, y = (int) Math.floor(at.y) - originY,
+                    z = (int) Math.floor(at.z) - originZ;
+            if (!solid(x, y, z)) return at;
+            Vec3 centre = new Vec3(x + originX + 0.5, y + originY + 0.5, z + originZ + 0.5);
+            Vec3 toEar = listener.subtract(centre), best = at;
+            double score = -Double.MAX_VALUE;
+            for (Direction d : Direction.values()) {
+                if (solid(x + d.getStepX(), y + d.getStepY(), z + d.getStepZ())) continue;
+                Vec3 normal = new Vec3(d.getStepX(), d.getStepY(), d.getStepZ());
+                if (normal.dot(toEar) > score) {
+                    score = normal.dot(toEar);
+                    best = centre.add(normal.scale(0.55));
+                }
+            }
+            return best;
         }
     }
 

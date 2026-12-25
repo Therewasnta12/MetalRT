@@ -3,7 +3,8 @@ Small Ray Tracing Mod for minecraft 26.3 that reqires Metal 4 and MetalRender
 
 ## Ray traced audio (experimental, off by default)
 
-Turn it on under **Ray traced audio** in the MetalRT settings (Mod Menu). Switched off, sound is vanilla.
+Turn it on under **Ray traced audio** in the MetalRT settings (Mod Menu). Switched off, sound is vanilla, and
+Directional Audio goes back to what it was if this setting had changed it.
 It works with ray traced graphics off too.
 
 A Metal compute kernel traces a 128 x 64 x 128 block grid around you, and the results drive OpenAL's own
@@ -19,6 +20,7 @@ on the audio thread.
 | Early reflections | Approximation: level and delay only, no direction, no impulse response |
 | Underwater | Fixed filter, plus traced loss at the water surface |
 | HRTF | Minecraft's own Directional Audio option |
+| First instant of a sound | Straight line only, so a short sound around a corner starts too quiet |
 
 Not used: a native Apple audio API or a custom convolver. Both would mean replacing Minecraft's sound engine.
 

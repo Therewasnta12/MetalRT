@@ -169,7 +169,7 @@ kernel void traceRays(device const ushort *grid [[buffer(0)]], constant Params &
             float3 to = p.source[i].xyz;
             float total = travelled + distance(pos, to);
             float3 amplitude = transmit(grid, p, pos, to);
-            float3 energy = power * amplitude * amplitude / (1 + total / 16) / float(p.connectBounces);
+            float3 energy = power * amplitude * amplitude / (1 + total / 16) / 8.0; // fixed, so more bounces only ever add energy
             if (total < EARLY_SECONDS * SPEED) out[i].early += float4(energy, energy.y * total / SPEED);
             else out[i].late.xyz += energy;
         }
