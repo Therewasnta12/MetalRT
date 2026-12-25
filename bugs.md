@@ -12,4 +12,5 @@
 - Leaves ar every broken and makes the logs benath the leaves look terriable
 - Water effect dont show well when a leaf or leaves are in the way
 - Clouds arnt moving
-- Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole 
+- Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole
+- Shading is weird sometimes and just only applies darkness to 2 or 3 walls instead of all when acceptable 
