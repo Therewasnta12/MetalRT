@@ -5,10 +5,19 @@
 #include <vector>
 #include <unordered_map>
 #include <cstring>
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <string>
 
 static id<MTLDevice> gDevice;
 static id<MTLCommandQueue> gQueue;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipes;
+// Profiling only: METALRT_AB=<older rt.metal> alternates it (A) with the built-in shader (B) every 16 frames,
+// so both are timed under the same clocks and load.
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gPipesA;
+static bool gUseA = false;
+static std::string variant() { return !gPipesA ? "" : gUseA ? "A." : "B."; }
 // Orders our queue against MetalRender's Metal 4 queue without stalling the CPU.
 static id<MTLSharedEvent> gEvent;
 static uint64_t gEventValue = 0;
@@ -35,7 +44,20 @@ struct Frame {
     id<MTLResidencySet> resident;
     NSArray *keep;
     uint64_t done;
+    id<MTL4CounterHeap> stamps;  // profiling only: one timestamp before the first pass and one after each
+    std::vector<std::string> passes;
 };
+static const int kStamps = 64;
+// METALRT_PROFILE=1 times every pass. Samples are milliseconds, keyed by pass, until Native.profile() takes them.
+static const bool gProfile = getenv("METALRT_PROFILE") != nullptr;
+static std::map<std::string, std::vector<double>> gSamples;
+static std::mutex gSampleLock;  // the build command buffer reports from another thread
+static NSUInteger gWidth = 0, gHeight = 0;
+static void sample(const std::string &name, double value) {
+    std::lock_guard<std::mutex> lock(gSampleLock);
+    auto &v = gSamples[name];
+    if (v.size() < 4096) v.push_back(value);
+}
 static Frame gFrames[3];
 static int gFrame = 0;
 static id<MTLSharedEvent> gFrameDone;
@@ -77,6 +99,14 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
         if (!p) return err.localizedDescription;
         gPipes[name] = p;
     }
+    if (const char *older = getenv("METALRT_AB")) {
+        NSString *text = [NSString stringWithContentsOfFile:@(older) encoding:NSUTF8StringEncoding error:&err];
+        id<MTLLibrary> lib = text ? [device newLibraryWithSource:text options:opts error:&err] : nil;
+        if (!lib) return err.localizedDescription;
+        gPipesA = [NSMutableDictionary new];
+        for (NSString *name in lib.functionNames)
+            gPipesA[name] = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+    }
     gQueue = [device newCommandQueue];
     gEvent = [device newSharedEvent];
     if (!gQueue || !gEvent) return @"could not create a command queue";
@@ -92,6 +122,13 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
         f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
         for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
+        if (gProfile) {
+            MTL4CounterHeapDescriptor *heap = [MTL4CounterHeapDescriptor new];
+            heap.type = MTL4CounterHeapTypeTimestamp;
+            heap.count = kStamps;
+            f.stamps = [device newCounterHeapWithDescriptor:heap error:&err];
+            if (!f.stamps) return err.localizedDescription;
+        }
     }
     gFrameDone = [device newSharedEvent];
     for (Frame &f : gExtra) {
@@ -165,7 +202,12 @@ static void buildScene(id<MTLCommandBuffer> cb) {
         for (int c = 0; c < 3; c++) inst.transformationMatrix.columns[c].elements[c] = 1;
         memcpy(&inst.transformationMatrix.columns[3], s + 5, 12);
         inst.options = MTLAccelerationStructureInstanceOptionOpaque | MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
-        inst.mask = 0xFF;
+        inst.mask = 1;  // bit 2 as well when the section holds glass, so the pane ray can skip the rest
+        for (NSUInteger q = first; q < first + quads; q++)
+            if (gPendingQuads[q * 2 + 1] >> 24 & 32) {
+                inst.mask = 3;
+                break;
+            }
         inst.accelerationStructureIndex = (uint32_t)used.count;
         inst.userID = (uint32_t)first;  // where this section's quad data starts
         instances.push_back(inst);
@@ -185,6 +227,7 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     id<MTLBuffer> data = [gDevice newBufferWithBytes:gPendingQuads.data() length:gPendingQuads.size() * 4 options:MTLResourceStorageModeShared];
     if (!accel || !topScratch || !scratch || !data) return;
 
+    if (gProfile) sample("count.blasBuilt", targets.count), sample("count.sections", used.count);
     if (targets.count) {
         id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
         for (NSUInteger i = 0; i < targets.count; i++)
@@ -202,6 +245,8 @@ static void buildScene(id<MTLCommandBuffer> cb) {
 
 // Entities move every frame, so they get a small structure of their own that only sun rays look at.
 static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
+    static id<MTLAccelerationStructure> none;  // with nothing to cast a shadow, build the placeholder once
+    if (gEntityVerts.empty() && none) return none;
     std::vector<float> verts = gEntityVerts;
     if (verts.empty()) verts.assign(12, 0.0f);  // one degenerate quad: nothing to hit
     size_t quads = verts.size() / 12;
@@ -225,6 +270,7 @@ static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
     id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
     [enc buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
     [enc endEncoding];
+    if (gEntityVerts.empty()) none = accel;
     return accel;
 }
 
@@ -275,16 +321,43 @@ static void barrier(id<MTL4ComputeCommandEncoder> enc) {
                  visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
+static void stamp(id<MTL4ComputeCommandEncoder> enc, Frame &f, const std::string &pass) {
+    if (!f.stamps || f.passes.size() >= kStamps) return;
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:f.stamps atIndex:f.passes.size()];
+    f.passes.push_back(variant() + pass);
+}
+
+// Call once the frame that wrote the stamps has finished: nothing here waits for the GPU.
+static void collect(Frame &f) {
+    if (f.passes.size() < 2) return;
+    NSData *data = [f.stamps resolveCounterRange:NSMakeRange(0, f.passes.size())];
+    if (data) {
+        const MTL4TimestampHeapEntry *t = (const MTL4TimestampHeapEntry *)data.bytes;
+        double ms = 1000.0 / gDevice.queryTimestampFrequency;
+        std::map<std::string, double> frame;  // passes that run twice add up
+        for (size_t i = 1; i < f.passes.size(); i++) frame[f.passes[i]] += (t[i].timestamp - t[i - 1].timestamp) * ms;
+        for (auto &p : frame) sample(p.first, p.second);
+        std::string prefix = f.passes[0].substr(0, f.passes[0].size() - strlen("start"));
+        sample(prefix + "total.stamped", (t[f.passes.size() - 1].timestamp - t[0].timestamp) * ms);
+    }
+    f.passes.clear();
+}
+
 static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<MTLTexture> sizeOf,
                 NSArray<id<MTLTexture>> *textures, int constant = 0) {
     for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
     int slot = 0;
     while (slot < 5 && kConstants[slot] != constant) slot++;
     [gTable setAddress:f.constants.gpuAddress + 1024 + 16 * slot atIndex:2];
-    [enc setComputePipelineState:gPipes[name]];
+    [enc setComputePipelineState:(gUseA ? gPipesA : gPipes)[name]];
     [enc setArgumentTable:gTable];
     [enc dispatchThreads:MTLSizeMake(sizeOf.width, sizeOf.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     barrier(enc);
+    if (f.stamps) {
+        std::string pass(name.UTF8String);
+        if (constant) pass += "." + std::to_string(constant);
+        stamp(enc, f, pass);
+    }
 }
 
 static void copy(id<MTL4ComputeCommandEncoder> enc, NSArray<id<MTLTexture>> *from, NSArray<id<MTLTexture>> *to) {
@@ -344,6 +417,7 @@ static bool submitExtra(id<MTL4CommandQueue> queue, NSArray<id<MTLTexture>> *tex
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
         if (timing) *timing = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+        if (timing && gProfile) sample("interpolate", *timing);
     }];
     id<MTL4CommandBuffer> cb = f.cb;
     [queue commit:&cb count:1 options:options];
@@ -386,6 +460,21 @@ extern "C" JNIEXPORT void JNICALL JNI(restore)(JNIEnv *, jclass, jlong mrContext
             copy(enc, @[ gFinal ], @[ color ]);
         });
     }
+}
+
+// "name median p95 samples" per line, then clears.
+extern "C" JNIEXPORT jstring JNICALL JNI(profile)(JNIEnv *env, jclass) {
+    std::lock_guard<std::mutex> lock(gSampleLock);
+    std::string out = "size " + std::to_string(gWidth) + "x" + std::to_string(gHeight) + "\n";
+    for (auto &p : gSamples) {
+        std::vector<double> &v = p.second;
+        std::sort(v.begin(), v.end());
+        char line[160];
+        snprintf(line, sizeof(line), "%-24s %9.3f %9.3f %5zu\n", p.first.c_str(), v[v.size() / 2], v[v.size() * 95 / 100], v.size());
+        out += line;
+    }
+    gSamples.clear();
+    return env->NewStringUTF(out.c_str());
 }
 
 extern "C" JNIEXPORT jfloat JNICALL JNI(interpMillis)(JNIEnv *, jclass) { return gInterpMs; }
@@ -436,14 +525,23 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
                                                    options:MTLResourceStorageModeShared];
         uint64_t built = ++gEventValue;
         [build encodeSignalEvent:gEvent value:built];
+        if (gProfile)
+            [build addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                sample("accel.build", (done.GPUEndTime - done.GPUStartTime) * 1000);
+            }];
         [build commit];
 
         Frame &f = gFrames[gFrame = (gFrame + 1) % 3];
         // maxed settings can be very slow: skip the effect for this frame rather than switching it off for good
         if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:4000]) return nullptr;
+        if (gProfile) collect(f);
         [f.allocator reset];
         memcpy(f.constants.contents, u, sizeof(u));
+        gWidth = color.width;
+        gHeight = color.height;
 
+        static uint64_t frames = 0;
+        gUseA = gPipesA && (frames++ / 16) % 2 == 0;
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
         NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
@@ -471,7 +569,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [gTable setResource:entities.gpuResourceID atBufferIndex:4];
         [gTable setAddress:before.gpuAddress atIndex:5];
 
+        stamp(enc, f, "start");
         copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
+        stamp(enc, f, "copy.in");
         run(enc, f, @"waveKernel", gWave[0], @[ gWave[old], gWave[cur], gField ]);
         if (shadowMode == 1) run(enc, f, @"shadowMapKernel", gShadow, @[ gShadow ]);
         run(enc, f, @"traceKernel", gMat, @[ gDepth, gShadow, gLight[2], gRefl[2], gGeom[cur], gMat, gColor, gField ]);
@@ -507,13 +607,17 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         if (moving) run(enc, f, @"motionKernel", gMotion[cur], @[ gDepth, gGeom[cur], gMotion[cur] ]);
         if (aa == 2) run(enc, f, @"taaKernel", gOut, @[ gOut, gTaa[old], gMotion[cur], gMotion[old], gTaa[cur], gWorld[cur] ]);
         else if (aa == 1) run(enc, f, @"fxaaKernel", gOut, @[ gOut, gWorld[cur] ]);
-        else copy(enc, @[ gOut ], @[ gWorld[cur] ]);
+        else {
+            copy(enc, @[ gOut ], @[ gWorld[cur] ]);
+            stamp(enc, f, "copy.aa");
+        }
         if (motion && debugInterp && usable) {  // debug view: show the in-between frame instead
             run(enc, f, @"interpKernel", gOut, @[ gWorld[cur], gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ]);
             copy(enc, @[ gInterp ], @[ color ]);
         } else {
             copy(enc, @[ gWorld[cur] ], @[ color ]);
         }
+        stamp(enc, f, "copy.out");
         gStreak = usable ? gStreak + 1 : moving ? 1 : 0;
         // later MetalRender work (hand, GUI, present) waits for us
         [enc barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll
@@ -525,6 +629,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
             if (done.error) fprintf(stderr, "MetalRT: %s\n", done.error.localizedDescription.UTF8String);
             gGpuMs = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+            if (gProfile) sample("total.commit", gGpuMs);
         }];
         [frameQueue waitForEvent:gEvent value:built];
         id<MTL4CommandBuffer> cb = f.cb;

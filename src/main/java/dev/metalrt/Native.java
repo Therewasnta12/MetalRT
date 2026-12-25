@@ -21,6 +21,9 @@ final class Native {
 
     static native float interpMillis();
 
+    /** Per-pass GPU times since the last call; empty unless started with METALRT_PROFILE=1. */
+    static native String profile();
+
     static native String render(long mrContext, long colorTexture, long depthTexture, ByteBuffer uniforms, int uniformBytes,
             int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean bloom,
             int antiAlias, boolean motion, String shaderSource);

@@ -8,6 +8,7 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContex
 public class RtGameTest implements FabricClientGameTest {
     @Override
     public void runTest(ClientGameTestContext context) {
+        if (System.getenv("METALRT_PROFILE") != null) return;  // that run is BenchGameTest's
         // reflections are judged at the settings most likely to show their faults
         Config.set("renderScale", 2);
         Config.set("rays", 3);
