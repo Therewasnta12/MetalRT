@@ -423,6 +423,35 @@ static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
     return accel;
 }
 
+// Whether nothing that bounced and lamp light depends on has changed for as long as the history remembers: no block nearby,
+// no lamp, no jump in the sky's colours. Mobs only stop sun rays, which are new every frame.
+static bool steady(const float *u) {
+    static std::vector<float> lights;
+    static float sky[8];
+    static uint64_t blocks = 0;
+    static int since = 0;
+    bool changed = u[55] > 0.5f || lights != gLights;  // u[55]: history dropped
+    if (gPending) {  // somewhere in a loaded world a block changes every second: only shapes within 64 blocks count
+        uint64_t now = 0;
+        for (size_t i = 0; i < gPendingSections.size(); i += kSection) {
+            float at[3];
+            memcpy(at, &gPendingSections[i + 5], 12);
+            if (MAX(fabsf(at[0]), MAX(fabsf(at[1]), fabsf(at[2]))) > 64) continue;
+            for (int c : {0, 1, 2}) now = (now ^ (uint32_t)gPendingSections[i + c]) * 0x100000001b3;
+        }
+        changed |= now != blocks;
+        blocks = now;
+    }
+    for (int i = 0; i < 8; i++) changed |= fabsf(u[60 + i] - sky[i]) > 0.03f;  // sunColor, skyColor
+    if (changed) {
+        lights = gLights;
+        memcpy(sky, u + 60, sizeof(sky));
+        since = 0;
+    } else since++;
+    if (gProfile) sample("count.steady", since);
+    return since > 120;
+}
+
 static void makeScaler(id<MTLTexture> from, NSUInteger w, NSUInteger h) {
     static id<MTL4Compiler> compiler;
     static NSUInteger tried[4];  // a size that was refused is not asked for again every frame
@@ -1025,6 +1054,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         bool roofed = falls || k[K_SURF] > 0 || k[K_SURF + 1] > 0, roofNew = roofed && !gRoof;
         if (!roofed) gRoof = nil;
         else if (roofNew) gRoof = makeTexture(MTLPixelFormatRGBA32Float, 128, 128);
+
+        bool still = steady(u);
+        u[212] = still && u[212] > 0.5f ? 0.75f : 0.5f;  // p12.x: share of frames settled light rests
 
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
         // With nothing to build there is nothing to submit there, and no hand-over between the queues to pay for.

@@ -149,6 +149,8 @@ public class BenchGameTest implements FabricClientGameTest {
             for (String f : from) server.runCommand("fill -16 179 -16 16 193 16 " + (scene.equals("stone") ? "stone" : wool) + " replace " + f);
             context.waitTicks(100);
             for (int on = 0; on < 2; on++) row(context, scene + " half refl" + on, half + " reflections=" + on);
+            if (scene.equals("wool") && System.getenv("METALRT_SHOTS") != null && wanted("wool change"))
+                for (String rest : new String[] { "1", "0" }) lampChange(context, server, half + " reflections=0 restLight=" + rest, "wool-change-rest" + rest);
             resize(context, 2560, 1600);
             for (int on = 0; on < 2; on++) row(context, scene + " big refl" + on, big + " reflections=" + on);
             resize(context, 1708, 960);
@@ -208,6 +210,22 @@ public class BenchGameTest implements FabricClientGameTest {
             context.takeScreenshot("moving-" + stop);
             context.waitTicks(120);
             context.takeScreenshot("moving-" + stop + "-settled");
+        }
+    }
+
+    /** A lamp appears in a room whose light has settled, and goes again: pictures of how fast the light follows. */
+    private static void lampChange(ClientGameTestContext context, TestServerContext server, String settings, String name) {
+        apply(settings);
+        for (String block : new String[] { "sea_lantern", "air" }) {
+            context.waitTicks(200);
+            context.takeScreenshot(name + "-" + block + "-before");
+            server.runCommand("setblock 0 184 6 " + block);
+            int at = 0;
+            for (int until : new int[] { 5, 15, 40, 200 }) {
+                context.waitTicks(until - at);
+                at = until;
+                context.takeScreenshot(name + "-" + block + "-" + until);
+            }
         }
     }
 

@@ -476,7 +476,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 probe.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, ctx.partialTick()));
         put(probe.getValue(EnvironmentAttributes.BLOCK_LIGHT_TINT, ctx.partialTick()), 1);
         put(probe.getValue(EnvironmentAttributes.AMBIENT_LIGHT_COLOR, ctx.partialTick()), 1);
-        put(0, Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
+        put(Config.get("restLight"), Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
         prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);

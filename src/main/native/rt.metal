@@ -32,7 +32,7 @@ struct Uniforms {
     float4 skyLight;    // vanilla's light map: what full sky light adds; w 1 = reflections were upscaled by MetalFX
     float4 blockLight;  // the same for full block light
     float4 ambient;
-    float4 p12;         // -, glass reflections, water absorption, reflections are averaged over frames
+    float4 p12;         // share of frames settled light rests, glass reflections, water absorption, reflections are averaged over frames
 };
 
 // Sky, weather and camera effects; mirrors MetalRT.fillCine
@@ -887,7 +887,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 samples = max(m.z - m.y * m.y, 0.0) < 0.04 * m.y * m.y + 1e-3 || m.x >= 32 ? 1 : (samples + 1) / 2;
             // whole 8x8 groups rest in turn, see reflectKernel
             rest = cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
-                && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < 0.5;
+                && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < u.p12.x;
         }
     }
     bool2 refresh = measuring(u, id, refreshShare(outLight.get_width() * outLight.get_height()), 0);
