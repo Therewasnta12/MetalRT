@@ -20,3 +20,5 @@
 - With the effect distance set to 32 chunks, it doesnt do all for some reaosn
 - Metalredner 0.20 MS MetalRT 30ms
 - water effects only load when your close for some reason
+- Water in the night is like the morning for some reason
+- 
