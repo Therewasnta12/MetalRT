@@ -111,7 +111,7 @@ static const int INFO = 192, DEBUG_VIEW = 48 + 9 * 4;  // p4.x
 static std::atomic<float> gInterpMs{0};  // index of info.x in the uniforms, set below
 static int gExtraIdx = 0, gStreak = 0;  // frames in a row with usable motion
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
-static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3
+static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3; no ray starts from gSpecGeom, so half floats do
 static id<MTL4FXSpatialScaler> gScaler;  // reflections to full resolution; nil unless that quality is chosen
 static id<MTLTexture> gSpecFull;
 static id<MTLFence> gScalerFence;
@@ -491,7 +491,7 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
     }
     gSpecWidth = MAX(w / sdiv, (NSUInteger)1);
     for (id<MTLTexture> __strong &t : gSpec) need(uses.mirrors, t, MTLPixelFormatRGBA16Float, gSpecWidth, MAX(h / sdiv, (NSUInteger)1));
-    for (id<MTLTexture> __strong &t : gSpecGeom) need(uses.mirrors, t, MTLPixelFormatRGBA32Float, gSpecWidth, MAX(h / sdiv, (NSUInteger)1));
+    for (id<MTLTexture> __strong &t : gSpecGeom) need(uses.mirrors, t, MTLPixelFormatRGBA16Float, gSpecWidth, MAX(h / sdiv, (NSUInteger)1));
     for (id<MTLTexture> __strong &t : gMotion) need(uses.motion, t, MTLPixelFormatRGBA32Float, w, h);
     for (id<MTLTexture> __strong &t : gTaa) need(uses.taa, t, MTLPixelFormatRGBA16Float, w, h);
     need(uses.interp, gInterp, color.pixelFormat, w, h);
