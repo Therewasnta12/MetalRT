@@ -37,4 +37,6 @@ The following mods are known not to work with MetalRender:
 
 You can configure the settings via the video settings and configure it from there
 
+./gradlew runclient --no-daemon to run
+
 
