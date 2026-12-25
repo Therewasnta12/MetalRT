@@ -52,14 +52,14 @@ struct Hit {
 constant float3 FACE_N[6] = {float3(0, -1, 0), float3(0, 1, 0), float3(0, 0, -1),
                              float3(0, 0, 1), float3(-1, 0, 0), float3(1, 0, 0)};
 
-static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool seeGlass = false) {
+static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool seeGlass = false, uint mask = 0xFF) {
     Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false, false};
     intersector<triangle_data, instancing> it;
     it.assume_geometry_type(geometry_type::triangle);
     it.force_opacity(forced_opacity::opaque);
     float tmin = 0.001;
     for (int i = 0; i < 8; i++) {
-        auto r = it.intersect(ray(o, d, tmin, maxT), s.accel);
+        auto r = it.intersect(ray(o, d, tmin, maxT), s.accel, mask);
         if (r.type == intersection_type::none) return h;
         Quad q = s.quads[r.user_instance_id + r.primitive_id / 2];
         float4 m = unpack_unorm4x8_to_float(q.props);
@@ -589,7 +589,10 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     if (u.p2.z > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
-        Hit pane = trace(s, u.camOff.xyz, look, far, false, true);  // water in front wins
+        // Only sections holding glass (mask 2) can answer. Most rays miss them all and are done; one that finds
+        // glass looks again at everything, since water or a block in front wins.
+        Hit pane = trace(s, u.camOff.xyz, look, far, false, true, 2);
+        if (pane.hit && pane.glass) pane = trace(s, u.camOff.xyz, look, far, false, true);
         if (pane.hit && pane.glass) {
             float3 gn = dot(pane.n, look) > 0 ? -pane.n : pane.n;
             float3 gp = u.camOff.xyz + look * pane.t + gn * 0.01;
