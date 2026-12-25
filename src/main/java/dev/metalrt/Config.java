@@ -110,6 +110,16 @@ final class Config {
         toggle("denoiser", "Ray tracing denoiser", true, "Off shows the raw rays.");
         slider("temporal", "Temporal smoothing", 0, 97, 90, "%", "Higher is smoother but trails more.");
         slider("denoise", "Spatial filter passes", 0, 5, 3, "", "");
+
+        section = "Ray traced audio";
+        toggle("acoustics", "Ray traced audio", false, "Experimental. Works even with ray tracing graphics off.");
+        choice("acQuality", "Acoustic quality", 1, "Rays, sound sources and update rate.", "Low", "Medium", "High");
+        choice("acReflections", "Reflection quality", 2, "Which bounces carry each sound to you.", "Off", "Early", "Full");
+        slider("acBounces", "Reflection bounces", 1, 16, 8, "", "More bounces reach further around corners.");
+        toggle("acOcclusion", "Sound occlusion", true, "Walls muffle; sound bends around edges.");
+        toggle("acReverb", "Environmental reverb", true, "Echo that follows the size and material of the space.");
+        toggle("acMaterials", "Material absorption", true, "Off treats every block as stone.");
+        choice("acSpatial", "Spatial audio", 0, "Sets Minecraft's Directional Audio option.", "Minecraft", "HRTF", "Stereo");
     }
 
     static int get(String key) {

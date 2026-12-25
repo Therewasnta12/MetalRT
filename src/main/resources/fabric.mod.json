@@ -9,7 +9,7 @@
     "client": ["dev.metalrt.MetalRT"],
     "modmenu": ["dev.metalrt.ModMenuCompat"]
   },
-  "mixins": ["metalrt.mixins.json"],
+  "mixins": ["metalrt.mixins.json", "metalrt-acoustics.mixins.json"],
   "depends": {
     "minecraft": "~26.3",
     "fabricloader": ">=0.20.1",
