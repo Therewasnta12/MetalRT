@@ -14,7 +14,7 @@ final class SettingsScreen extends Screen {
 
     private final Screen parent;
     private final List<String> tabs = Config.SETTINGS.stream().map(Config.Setting::section).distinct().toList();
-    private int tab, scroll;
+    private int tab, scroll, tabScroll;
     private Config.Setting dragging;
     private int left, top, right, bottom;
 
@@ -34,11 +34,6 @@ final class SettingsScreen extends Screen {
 
     private List<Config.Setting> shown() {
         return Config.SETTINGS.stream().filter(s -> s.section().equals(tabs.get(tab)) && !s.key().equals("emergency")).toList();
-    }
-
-    /** Tabs share the height there is. */
-    private int tabHeight() {
-        return Math.min(20, (listBottom() - listTop()) / tabs.size());
     }
 
     private int listTop() {
@@ -61,14 +56,16 @@ final class SettingsScreen extends Screen {
         g.text(font, "MetalRT", left + 10, top + 8, ACCENT);
         g.text(font, "Ray Tracing", left + 14 + font.width("MetalRT"), top + 8, DIM);
 
+        g.enableScissor(left + 6, listTop(), left + SIDE, listBottom());
         for (int i = 0; i < tabs.size(); i++) {
-            int y = listTop() + i * tabHeight(), h = tabHeight() - 2;
-            boolean hover = in(mouseX, mouseY, left + 6, y, left + SIDE, y + h);
-            if (i == tab || hover) g.fill(left + 6, y, left + SIDE, y + h, i == tab ? 0xFF25304A : 0xFF1C202B);
-            if (i == tab) g.fill(left + 6, y, left + 8, y + h, ACCENT);
-            g.text(font, font.plainSubstrByWidth(tabs.get(i), SIDE - 16), left + 12, y + (h - 8) / 2, i == tab ? TEXT : DIM);
+            int y = listTop() + i * 20 - tabScroll;
+            boolean hover = in(mouseX, mouseY, left + 6, Math.max(y, listTop()), left + SIDE, Math.min(y + 18, listBottom()));
+            if (i == tab || hover) g.fill(left + 6, y, left + SIDE, y + 18, i == tab ? 0xFF25304A : 0xFF1C202B);
+            if (i == tab) g.fill(left + 6, y, left + 8, y + 18, ACCENT);
+            g.text(font, font.plainSubstrByWidth(tabs.get(i), SIDE - 16), left + 12, y + 5, i == tab ? TEXT : DIM);
         }
 
+        g.disableScissor();
         boolean em = MetalRT.emergency();
         g.fill(right - 128, top + 3, right - 6, top + 20, em ? 0xFFD9362F : 0xFF4A2326);
         g.centeredText(font, "Emergency: " + (Config.on("emergency") ? "ON" : em ? "AUTO" : "OFF"), right - 67, top + 8,
@@ -83,7 +80,7 @@ final class SettingsScreen extends Screen {
             if (hover) help = s.help();
             g.fill(x0, y, x1, y + CARD, hover ? 0xFF232836 : 0xFF1A1E29);
             g.text(font, s.label(), x0 + 8, y + 9, TEXT);
-            int v = Config.get(s.key());
+            int v = Config.chosen(s.key());
             int cx = x1 - CONTROL - 8;
             if (s.isToggle()) {
                 int px = x1 - 34;
@@ -121,7 +118,8 @@ final class SettingsScreen extends Screen {
             return true;
         }
         for (int i = 0; i < tabs.size(); i++) {
-            if (in(mx, my, left + 6, listTop() + i * tabHeight(), left + SIDE, listTop() + (i + 1) * tabHeight() - 2)) {
+            int y = listTop() + i * 20 - tabScroll;
+            if (in(mx, my, left + 6, Math.max(y, listTop()), left + SIDE, Math.min(y + 18, listBottom()))) {
                 tab = i;
                 scroll = 0;
                 return true;
@@ -132,10 +130,10 @@ final class SettingsScreen extends Screen {
         for (Config.Setting s : shown()) {
             if (in(mx, my, left + SIDE + 8, y, right - 8, y + CARD)) {
                 if (s.isToggle()) {
-                    Config.set(s.key(), Config.on(s.key()) ? 0 : 1);
+                    Config.set(s.key(), Config.chosen(s.key()) != 0 ? 0 : 1);
                 } else if (s.names() != null) { // right click goes back
                     int step = event.button() == 1 ? s.names().length - 1 : 1;
-                    Config.set(s.key(), (Config.get(s.key()) + step) % s.names().length);
+                    Config.set(s.key(), (Config.chosen(s.key()) + step) % s.names().length);
                 } else if (mx >= right - 16 - CONTROL) {
                     dragging = s;
                     drag(mx);
@@ -167,6 +165,10 @@ final class SettingsScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double dx, double dy) {
+        if (x < left + SIDE) {
+            tabScroll = Math.clamp(tabScroll - (int) (dy * 14), 0, Math.max(0, tabs.size() * 20 - (listBottom() - listTop())));
+            return true;
+        }
         int max = Math.max(0, shown().size() * (CARD + GAP) - (listBottom() - listTop()));
         scroll = Math.clamp(scroll - (int) (dy * 14), 0, max);
         return true;

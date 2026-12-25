@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "environment": "client",
   "entrypoints": {
-    "fabric-client-gametest": ["dev.metalrt.AcousticGameTest", "dev.metalrt.RtGameTest", "dev.metalrt.BenchGameTest"]
+    "fabric-client-gametest": ["dev.metalrt.AcousticGameTest", "dev.metalrt.RtGameTest", "dev.metalrt.BenchGameTest",
+      "dev.metalrt.CineGameTest"]
   }
 }

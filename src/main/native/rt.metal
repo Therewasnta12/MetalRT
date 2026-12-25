@@ -32,7 +32,95 @@ struct Uniforms {
     float4 skyLight;    // vanilla's light map: what full sky light adds
     float4 blockLight;  // the same for full block light
     float4 ambient;
+    float4 p12;         // -, glass reflections, water absorption, reflections are averaged over frames
 };
+
+// Sky, weather and camera effects; mirrors MetalRT.fillCine
+struct Cine {
+    float4x4 invViewProj;   // camera at the origin
+    float4x4 prevViewProj;
+    float4 cam;      // x and z in blocks (wrapped every 8192), y altitude, w frame index
+    float4 moved;    // since the last frame, w 1 = drop history
+    float4 sun;      // direction, also below the horizon, w 1 = sun and moon are shown
+    float4 moon;     // direction, share of the face that is lit
+    float4 light;    // direction of whichever lights the world, w strength of cloud shadows
+    float4 sky;      // on, haze, sun glow, exposure
+    float4 cloud;    // on, cover, base altitude, thickness
+    float4 quality;  // cloud steps, cloud light steps, stars, last frame's depth is usable
+    float4 wind;     // cloud drift x and z, rise, seconds
+    float4 weather;  // how overcast, storm, lightning
+    float4 night;    // darkness, cos and sin of the star angle, side of the moon that is lit
+    float4 fog;      // on, density per block, falloff height, steps
+    float4 haze;     // traced shafts, aerial density per block, distance where the world ends, eye in open air
+    float4 lens;     // depth of field, focus distance, motion blur, colour fringe
+    float4 film;     // grain, flare, highlights, sky lights the world
+    float4 grade;    // on, temperature, tint, shadows
+    float4 surf;     // wet ground, settled snow, what falls everywhere (0 by climate, 1 rain, 2 snow), 1 = snow lies everywhere
+    float4 fall;     // rain, snow, layers of drops
+    float4 rainAt;   // camera among the falling drops, which stand still in their own frame (wrapped every 256)
+    float4 snowAt;
+    float4 gust;     // wind x and z, fall speed of rain and of snow, blocks per second
+    float4 bolt;     // where lightning struck, from the camera; w its strength now
+    float4 air;      // camera within the climate grid, in blocks
+    uint4 kinds[4];  // climate grid: 16 x 16 columns of 16 blocks, two bits each, 0 dry, 1 rain, 2 snow
+};
+
+constant float MOONLIGHT = 0.0012, CLOUD_SHADOW_SPAN = 2048;
+constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
+constexpr sampler panorama(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+
+// scene light to linear screen light; each channel saturates on its own, so sunsets keep their colour
+static float3 filmic(float3 c) { return 1 - exp(-c); }
+
+// The eye adapts: twilight is thousands of times fainter than noon but must not look black.
+static float exposure(constant Cine& k) {
+    constexpr float at[7] = {-0.30, -0.20, -0.12, -0.05, 0.02, 0.15, 0.50}, stops[7] = {8.9, 8.8, 8.3, 6.6, 4.9, 3.9, 3.4};
+    float s = stops[0];
+    for (int i = 0; i < 6; i++) s = mix(s, stops[i + 1], saturate((k.sun.y - at[i]) / (at[i + 1] - at[i])));
+    return exp2(s) * k.sky.w;
+}
+
+// sky maps: all directions, with more rows near the horizon where the colours are
+static float2 skyUv(float3 d) {
+    float e = asin(clamp(d.y, -1.0, 1.0)) / M_PI_2_F;
+    return float2(atan2(d.z, d.x) / (2 * M_PI_F) + 0.5, 0.5 + 0.5 * sign(e) * sqrt(abs(e)));
+}
+static float3 skyDirection(float2 uv) {
+    float v = uv.y * 2 - 1, e = sign(v) * v * v * M_PI_2_F, a = (uv.x - 0.5) * 2 * M_PI_F;
+    return float3(cos(e) * cos(a), sin(e), cos(e) * sin(a));
+}
+static float3 cineDirection(constant Cine& k, float2 uv) {
+    float4 p = k.invViewProj * float4(uv * 2 - 1, 0.5, 1);
+    return normalize(p.xyz / p.w);
+}
+
+// share of the sunlight that clouds let through to a point given from the camera
+static float cloudShade(constant Cine& k, texture2d<float, access::sample> shade, float3 rel) {
+    if (k.light.w <= 0) return 1;
+    float up = k.cloud.z - (rel.y + k.cam.y);
+    if (up <= 0) return 1;
+    float2 q = (rel.xz + k.light.xz / max(k.light.y, 0.15) * up) / CLOUD_SHADOW_SPAN;
+    float inside = 1 - smoothstep(0.4, 0.5, max(abs(q.x), abs(q.y)));
+    return mix(1.0, shade.sample(lutSampler, q + 0.5).r, k.light.w * inside);
+}
+
+// share of rain (x) and snow (y) in the climate of a point given from the camera, blended across borders
+static float2 climate(constant Cine& k, float3 rel) {
+    float2 at = clamp((k.air.xy + rel.xz) / 16 - 0.5, 0.0, 14.99), f = smoothstep(0.1, 0.9, fract(at)), sum = 0;
+    for (int i = 0; i < 4; i++) {
+        int2 o = int2(i & 1, i >> 1), q = int2(at) + o;
+        uint kind = k.kinds[q.y >> 2][q.y & 3] >> (q.x * 2) & 3;
+        sum += (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y) * float2(kind == 1, kind == 2);
+    }
+    return sum;
+}
+
+// how wet (x) and how snowed over (y) open ground is there
+static float2 groundAt(constant Cine& k, float3 rel) {
+    if (k.surf.x <= 0 && k.surf.y <= 0) return 0;
+    float2 c = climate(k, rel);
+    return k.surf.xy * float2(k.surf.z == 1 || k.surf.w > 0.5 ? 1 : c.x, k.surf.w > 0.5 ? 1 : c.y);
+}
 
 struct Quad {
     uint albedo;  // rgb8, then vanilla's light in front of the face: block in the low four bits, sky in the high
@@ -113,6 +201,22 @@ static bool clearPath(Scene s, float3 o, float3 d, float maxT) {
     return it.intersect(ray(o, d, 0.001, maxT), s.accel, SOLID).type == intersection_type::none;
 }
 
+// what rain and snow do to a surface that a ray found; it must see straight up
+static void weathered(constant Cine& k, float3 rel, thread Hit& h) {
+    if ((k.surf.x <= 0 && k.surf.y <= 0) || h.lightmap >> 4 < 15 || h.water || h.emit > 0) return;
+    float2 g = groundAt(k, rel);
+    if (h.face != 1) g.y = 0;
+    if (h.metal < 0.5) h.albedo *= 1 - 0.3 * g.x * (1 - g.y);
+    h.albedo = mix(h.albedo, float3(0.84, 0.87, 0.92), g.y);
+}
+
+// how far a point in mesh space is above the highest block of its column; the map follows the camera
+static float aboveRoof(constant Uniforms& u, texture2d<float, access::read> roof, float3 p) {
+    float2 d = abs(p.xz - u.camOff.xz);
+    if (max(d.x, d.y) > 61) return 0;
+    return p.y + u.info.z - roof.read(uint2((int2(floor(p.xz)) + int2(u.info.yw)) & 127)).r;
+}
+
 static uint pcg(thread uint& s) {
     s = s * 747796405u + 2891336453u;
     uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
@@ -131,7 +235,10 @@ static float3 cosineDir(float3 n, float2 xi) {  // cosine-weighted: a uniform sp
     return normalize(n + 0.999 * float3(r * cos(a), r * sin(a), z));
 }
 
-static float3 sky(constant Uniforms& u, float3 d) {
+static float3 toDisplay(float3 c);
+
+static float3 sky(constant Uniforms& u, constant Cine& k, texture2d<float, access::sample> map, float3 d) {
+    if (k.film.w > 0.5) return toDisplay(map.sample(panorama, skyUv(d)).rgb) * u.skyColor.w;
     float up = saturate(d.y * 0.5 + 0.5);
     return u.skyColor.rgb * mix(0.35, 1.0, up) * u.skyColor.w;
 }
@@ -208,6 +315,8 @@ struct Bound {  // everything lighting needs, handed down as one
     primitive_acceleration_structure entities;
     device Cell* cells;
     const device Lamp* lamps;
+    constant Cine& cine;
+    texture2d<float, access::sample> skyMap;
 };
 
 static bool sunUp(constant Uniforms& u) { return u.sunColor.w > 0.5; }
@@ -275,9 +384,10 @@ static float4 gather(Bound b, float3 p, float3 n, thread uint& seed) {
     if (b.u.p0.x > 1) {
         float3 rd = cosineDir(n, float2(rnd(seed), rnd(seed)));
         Hit h = trace(b.s, p, rd, 32, SOLID);
-        if (!h.hit) got.rgb += sky(b.u, rd);
+        if (!h.hit) got.rgb += sky(b.u, b.cine, b.skyMap, rd);
         else {
             float3 q = p + rd * h.t;
+            weathered(b.cine, q - b.u.camOff.xyz, h);
             int at = findCell(b.cells, cellKey(b.u, q, h), false);
             float4 there = at >= 0 && b.cells[at].count >= 4 ? float4(half4(b.cells[at].light))
                                                              : float4(0, 0, 0, sunAt(b, q + h.n * 0.01, h.n));
@@ -608,6 +718,30 @@ static float shadowFromMap(constant Uniforms& u, texture2d<float, access::read> 
     return lit / 9;
 }
 
+// where water stands on level ground, 0 to 1
+static float puddleAt(constant Uniforms& u, float3 p, float wet) {
+    float2 at = p.xz + u.p6.xy;
+    float n = vnoise(at, int2(97, 103), 0) * 0.65 + vnoise(at, int2(331, 307), 0) * 0.35;
+    return smoothstep(0.0, 0.14, n - mix(0.85, 0.46, wet));
+}
+
+// Rings that drops leave on standing water: slope in xy, crest in z.
+static float3 rings(float2 p, float seconds, float amount) {
+    float3 sum = 0;
+    for (int i = 0; i < 2; i++) {
+        float2 q = p * (i ? 1.9 : 1.4) + i * 7.3, c = floor(q);
+        uint h = hash(uint(int(c.x) + 4096) + hash(uint(int(c.y) + 4096) + i));
+        float age = seconds * 1.6 + float(h & 255) / 256;
+        h = hash(h + uint(age));  // another spot every time
+        age = fract(age);
+        if (float(h & 255) / 255 > amount) continue;
+        float2 d = q - c - 0.5 - (float2(h >> 8 & 255, h >> 16 & 255) / 255 - 0.5) * 0.4;
+        float r = length(d), off = r - age * 0.32, wave = sin(off * 45) * exp(-abs(off) * 22) * (1 - age);
+        sum += float3(d / max(r, 1e-3) * wave, max(wave, 0.0));
+    }
+    return sum;
+}
+
 struct Surface {
     Hit surf;
     float3 p, n, v;
@@ -628,7 +762,7 @@ static bool skipPixel(constant Uniforms& u, Scene s, float2 uv, float d) {
     return !(top.hit && top.water);
 }
 
-static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::read> depthTex, int2 c, float d) {
+static Surface surfaceAt(constant Uniforms& u, Scene s, constant Cine& k, texture2d<float, access::read> roof, depth2d<float, access::read> depthTex, int2 c, float d) {
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
     float2 px = 1 / dsize;
     float2 cuv = (float2(c) + 0.5) * px;
@@ -676,6 +810,15 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // plants, leaves and entities: per-pixel normals there are noise, so light them evenly
     bool foliage = !surf.hit || surf.leaves;
     if (foliage) n = float3(0, 1, 0);
+    // rain: a film of water smooths what faces the open sky, standing in puddles here and there; snow is dull
+    if ((k.surf.x > 0 || k.surf.y > 0) && surf.hit && !foliage && !surf.water && metal < 0.5) {
+        float2 g = groundAt(k, p - u.camOff.xyz);
+        if (n.y > 0.7 && aboveRoof(u, roof, p) > -0.06) {
+            bool soaks = surf.albedo.g > 1.15 * max(surf.albedo.r, surf.albedo.b);  // shortcut: green means grass; needs a material flag if another green block must hold puddles
+            rough = mix(rough, min(rough, soaks ? 0.75 : mix(0.45, 0.05, puddleAt(u, p, g.x))), saturate(g.x * 1.5));
+            rough = mix(rough, 0.95, g.y);
+        } else if (abs(n.y) < 0.3 && aboveRoof(u, roof, p + n * 0.3) > 0) rough = mix(rough, min(rough, 0.6), g.x);
+    }
     return {surf, p, n, v, dist, eps, rough, metal, albedo, foliage};
 }
 
@@ -693,9 +836,11 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                         device Cell* cells [[buffer(6)]], const device Lamp* lamps [[buffer(7)]],
                         texture2d<float, access::read> hMoments [[texture(8)]],
                         texture2d<float, access::read> hGeom [[texture(9)]],
+                        constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(10)]],
+                        texture2d<float, access::read> roof [[texture(11)]],
                         uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
-    Bound b = {u, s, entities, cells, lamps};
+    Bound b = {u, s, entities, cells, lamps, cine, skyMap};
     float2 size = float2(outLight.get_width(), outLight.get_height());
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
     float2 uv = (float2(id) + 0.5) / size;
@@ -708,7 +853,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         outMat.write(float4(0, 0, 0, 1), id);
         return;
     }
-    Surface at = surfaceAt(u, s, depthTex, c, d);
+    Surface at = surfaceAt(u, s, cine, roof, depthTex, c, d);
     Hit surf = at.surf;
     float3 p = at.p, n = at.n, v = at.v, albedo = at.albedo;
     float dist = at.dist, eps = at.eps, rough = at.rough, metal = at.metal;
@@ -734,29 +879,31 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             if (abs(hGeom.read(q).w - length(was)) < 0.03 * dist + 0.1 && m.x >= 12)
                 samples = max(m.z - m.y * m.y, 0.0) < 0.04 * m.y * m.y + 1e-3 || m.x >= 32 ? 1 : (samples + 1) / 2;
             // whole 8x8 groups rest in turn, see reflectKernel
-            rest = m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
+            rest = cine.bolt.w <= 0 && m.x >= 32 && abs(hGeom.read(q).w - length(was)) < 0.02 * dist + 0.05 && dot(normalize(hGeom.read(q).xyz), n) > 0.9
                 && fract(52.9829189 * fract(dot(float2(id / 8), float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399) < 0.5;
         }
     }
     float refresh = refreshShare(outLight.get_width() * outLight.get_height());
     float3 gi = 0;
     float ao = 0;
-    for (int i = 0; i < (foliage || distant || rest ? 0 : samples); i++) {
+    bool unlit = foliage || distant || rest || (bounces == 0 && u.p0.w <= 0);  // nothing asked for: no rays
+    for (int i = 0; i < (unlit ? 0 : samples); i++) {
         float index = float(uint(u.camOff.w) % 4096 * uint(stride) + uint(i));
         float3 rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909)));
         Hit h = trace(s, o, rd, 32, SOLID);
         if (h.hit) ao += saturate(1 - h.t / u.p0.z);
         if (bounces == 0) continue;
         if (!h.hit) {
-            gi += sky(u, rd);
+            gi += sky(u, cine, skyMap, rd);
             continue;
         }
+        weathered(cine, o + rd * h.t - u.camOff.xyz, h);
         float3 hp = o + rd * h.t, got = leaving(b, hp, h, arrivingAt(b, hp, h, refresh, seed));
         gi += got * min(1.0, 3 / max(max3(got.x, got.y, got.z), 1e-4));  // a tiny bright source must not leave fireflies
     }
     gi /= samples;
     ao = 1 - ao / samples * u.p0.w;
-    if ((foliage || distant) && bounces > 0) gi = sky(u, n);  // what open ground gets, so plants don't look darker
+    if ((foliage || distant) && bounces > 0) gi = sky(u, cine, skyMap, n);  // what open ground gets, so plants don't look darker
 
     float sun = 1;
     int mode = int(u.p1.y);
@@ -816,6 +963,13 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     } else if (u.p11.x > 0 && !rest) {
         lamp += lampLight(b, o, n, foliage, samples < stride ? 1 : int(u.p11.y), seed);
         lamp *= min(1.0, 4 / max(max3(lamp.x, lamp.y, lamp.z), 1e-4));
+    }
+
+    if (cine.bolt.w > 0 && !distant) {  // lightning: a tall thin lamp, checked with one shadow ray somewhere along it
+        float3 to = cine.bolt.xyz + u.camOff.xyz + float3(0, 4 + 50 * rnd(seed), 0) - o;
+        float d = length(to), facing = foliage ? 0.6 : saturate(dot(n, to / d));
+        if (facing > 0 && clearPath(s, foliage ? o + to / d : o, to / d, min(d - 1, 256.0)))
+            lamp += float3(0.8, 0.87, 1) * (cine.bolt.w * facing * 2.2 / (1 + d * d / 6400));
     }
 
     bool water = surf.hit && surf.water && u.p5.x > 0.5 && u.p5.w < 0.5;
@@ -891,6 +1045,7 @@ static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2
             finished(u, last, point, col);
         } else {
             // shaded the way the composite shades what is on screen
+            weathered(b.cine, point.xyz, h);
             float3 hp = o + rd * h.t, base = vanilla(u, h);
             light = arrivingAt(b, hp, h, refresh, seed);
             col = base;
@@ -910,7 +1065,7 @@ static float3 reflected(Bound b, depth2d<float, access::read> depthTex, texture2
         if (h.emit > 0) col = max(col, toLinear(h.albedo) * h.emit * 4 * u.p4.y);
     } else {
         if (onScreen(u, depthTex, color, float4(rd, 0), col)) finished(u, last, float4(rd, 0), col);
-        else col = u.skyColor.rgb;
+        else col = b.cine.sky.x > 0.5 ? toDisplay(b.skyMap.sample(panorama, skyUv(rd)).rgb) : u.skyColor.rgb;
         col = toLinear(col);
     }
     return col;
@@ -980,10 +1135,12 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
                           texture2d<float, access::read> oldGeom [[texture(9)]],
                           primitive_acceleration_structure entities [[buffer(4)]],
                           device Cell* cells [[buffer(6)]], const device Lamp* lamps [[buffer(7)]],
-                          constant Fluids& fluids [[buffer(8)]],
+                          constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(10)]],
+                        texture2d<float, access::read> roof [[texture(11)]],
+                          constant Fluids& fluids [[buffer(9)]],
                           uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
-    Bound b = {u, s, entities, cells, lamps};
+    Bound b = {u, s, entities, cells, lamps, cine, skyMap};
     uint seed = hash(id.x + hash(id.y + hash(uint(u.camOff.w))));
     float refresh = refreshShare(outSpec.get_width() * outSpec.get_height());
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
@@ -994,7 +1151,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     outGeom.write(float4(0, 0, 0, -1), id);
     if (u.p2.x < 0.5) return;
     // glass in front of what the depth buffer holds: a clean mirror over whatever shows through
-    if (u.p2.z > 0.5) {
+    if (u.p2.z > 0.5 && u.p12.y > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
         Hit pane = trace(s, u.camOff.xyz, look, far, GLASS);
@@ -1013,7 +1170,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     bool dull;
     if (!sharedSurface(u, geom, mat, uv, length(unproject(u, uv, d)), at, dull)) {
         if (dull || skipPixel(u, s, uv, d)) return;
-        at = surfaceAt(u, s, depthTex, c, d);
+        at = surfaceAt(u, s, cine, roof, depthTex, c, d);
     }
     bool water = at.surf.hit && at.surf.water;
     bool waterOn = water && u.p5.x > 0.5 && u.p5.w < 0.5;
@@ -1022,6 +1179,8 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     float3 n = at.n, v = at.v;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
     if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 80));
+    if (cine.fall.x > 0 && at.n.y > 0.9 && at.rough < 0.3 && at.dist < 24 && aboveRoof(u, roof, at.p) > -0.2)
+        n = normalize(n + float3(1, 0, 1) * rings(at.p.xz + u.p6.xy, u.p6.z, cine.fall.x * climate(cine, at.p - u.camOff.xyz).x).xzy * 0.5 * (1 - at.dist / 24));
     if (water && n.y > 0.7) {
         float2 slope = ripples(fluids, at.p).yz * saturate(1 - at.dist / 64);
         n = normalize(n - float3(slope.x, 0, slope.y));
@@ -1049,7 +1208,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     // 8x8 groups take turns: the GPU runs them in step, so a group saves time only when all of it is skipped.
     float2 slot = frames >= 1 ? float2(id / 8) : float2(id);
     float turn = fract(52.9829189 * fract(dot(slot, float2(0.06711056, 0.00583715))) + u.camOff.w * 0.61803399);
-    if (u.p4.z > 0 && turn >= share) return;
+    if (u.p4.z > 0 && u.p12.w > 0.5 && turn >= share) return;  // without an average the gaps would show
     // the sampling tail is trimmed: its rare wild directions only show up as sparkles
     float2 xi = float2(rnd(seed), rnd(seed) * 0.9);
     float3 rd = reflect(v, ggxNormal(n, -v, max(at.rough * at.rough, 0.001), xi));
@@ -1178,7 +1337,7 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                            texture2d<float, access::write> outLight [[texture(6)]],
                            texture2d<float, access::write> outRefl [[texture(7)]],
                            texture2d<float, access::read> hMoments [[texture(8)]],  // frames, mean, mean square
-                           texture2d<float, access::write> outMoments [[texture(9)]],
+                           texture2d<float, access::write> outMoments [[texture(9)]], constant Cine& k [[buffer(8)]],
                            uint2 id [[thread_position_in_grid]]) {
     float4 l = light.read(id), r = refl.read(id), g = geom.read(id);
     bool rest = l.a < 0;
@@ -1220,7 +1379,7 @@ kernel void temporalKernel(constant Uniforms& u [[buffer(0)]],
                 if (rest) count = om.x;
                 l = mix(l, ol, keep);
                 moments = mix(moments, om.yz, keep);
-                r.rgb = mix(r.rgb, orf.rgb, rest ? 1 : min(keep, 0.93));  // lamps are carried around: shorter memory
+                r.rgb = mix(r.rgb, orf.rgb, rest ? 1 : min(keep, k.bolt.w > 0 ? 0.3 : 0.93));  // lamps are carried around: shorter memory
                 // sunlight: old values may only lie within what rays nearby see now, so a moving shadow
                 // updates at once while a noisy penumbra still averages out
                 float lo = r.a, hi = r.a;
@@ -1292,7 +1451,7 @@ kernel void brightKernel(constant Uniforms& u [[buffer(0)]],
                          texture2d<float, access::sample> scene [[texture(0)]],
                          texture2d<float, access::sample> refl [[texture(1)]],
                          texture2d<float, access::write> out [[texture(2)]],
-                         texture2d<float, access::read> geom [[texture(3)]],
+                         texture2d<float, access::read> geom [[texture(3)]], constant Cine& k [[buffer(8)]],
                          uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1304,6 +1463,7 @@ kernel void brightKernel(constant Uniforms& u [[buffer(0)]],
     float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
     float glow = saturate((lum - u.p3.x) / max(1 - u.p3.x, 0.05));
     float4 g = geom.read(uint2(uv * float2(geom.get_width(), geom.get_height())));
+    if (g.w < 0 && k.sky.x > 0.5) glow *= glow * 0.5;  // the sun brings its own glow, and a bright sky is no lamp
     if (g.w >= 0 && length_squared(g.xyz) > 12) glow = max(glow, lum * 1.5 * u.p8.x);  // light sources glow
     out.write(float4(c * glow, 1), id);
 }
@@ -1334,7 +1494,14 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> field [[texture(8)]],
                             texture2d<float, access::read> spec [[texture(9)]],
                             texture2d<float, access::read> specGeom [[texture(10)]],
-                            constant Fluids& fluids [[buffer(8)]],
+                            constant Cine& k [[buffer(8)]],
+                            texture2d<float, access::sample> fog [[texture(11)]],
+                            texture2d<float, access::sample> cloudShadow [[texture(12)]],
+                            texture2d<float, access::sample> clouds [[texture(13)]],
+                            texture2d<float, access::sample> cloudDist [[texture(14)]],
+                            texture2d<float, access::sample> skyView [[texture(15)]],
+                            texture2d<float, access::read> roof [[texture(16)]], texture2d<float, access::sample> skyMap [[texture(17)]],
+                            constant Fluids& fluids [[buffer(9)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -1446,6 +1613,15 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float4 pane = specGeom.read(paneAt);
     bool glass = pane.w >= 0 && length_squared(pane.xyz) > 6.25;
     float3 c = src.rgb;
+    bool air = u.p5.w < 0.5 && k.haze.w > 0.5;
+    float cloudy = dist >= 0 && air ? cloudShade(k, cloudShadow, normalize(unproject(u, uv, 0.5)) * dist) : 1;
+    r.a *= cloudy;
+    // how the sky's light differs in hue from noon's, which is what the raster image was lit with
+    float3 hue = 1;
+    if (air && k.sky.x > 0.5 && k.film.w > 0.5) {
+        float3 l_ = skyView.sample(panorama, float2(0.5, 0.97)).rgb + skyView.sample(panorama, skyUv(normalize(float3(k.sun.x, 0.15, k.sun.z)))).rgb;
+        hue = clamp(l_ / max(luma(l_), 1e-5) / float3(0.72, 1.03, 1.45), 0.45, 2.2);
+    }
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
         float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
@@ -1509,8 +1685,33 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             float4 mg = specGeom.read(moved);
             if (dist < 48 && mg.w >= 0 && abs(mg.w - dist) < 0.1 * dist + 0.2) specLight = spec.read(moved).rgb;
         }
+        if ((k.surf.x > 0 || k.surf.y > 0) && !waterPx && u.p5.w < 0.5 && tag < 3.5 && !(tag > 1.5 && tag < 2.5)) {
+            float3 rel = ray_ * dist, p = rel + u.camOff.xyz, n = normalize(nearGeom.xyz);
+            float2 ground = groundAt(k, rel), at_ = p.xz + p.y * 0.7 + u.p6.xy;
+            bool mapped = max(abs(rel.x), abs(rel.z)) <= 60;
+            float over = mapped ? aboveRoof(u, roof, p - n * 0.03) + 0.03 * n.y : n.y > 0.7 ? 0 : -1;
+            // drifts grow from patches, and a ragged edge hangs over the side of the block
+            float patchy = vnoise(at_, int2(331, 307), 0) * 0.55 + vnoise(at_, int2(1801, 1693), 0) * 0.45;
+            float snow = smoothstep(patchy * 0.7, patchy * 0.7 + 0.3, ground.y) * smoothstep(-0.05 - 0.3 * ground.y * patchy, -0.02, over) * (over < 0.12 ? 1 : 0);
+            float wet = mapped ? (aboveRoof(u, roof, p + n * 0.3) > -0.06 ? 1 : 0) : n.y > 0.7 ? 1 : 0.5;
+            wet *= ground.x * (1 - snow) * (n.y > 0.5 ? 1 : 0.6);
+            c *= 1 - (tag < 1.5 ? 0.3 : 0.1) * wet;  // water in the pores swallows light; metal only gets a film
+            float3 day = min(u.ambient.rgb + 0.04 + u.skyLight.rgb, 1.0);
+            c = mix(c, float3(0.90, 0.93, 0.97) * day * (0.94 + 0.06 * vnoise(at_ * 3, int2(1801, 1693), 0)), snow * 0.96);
+            m.rgb = mix(m.rgb, float3(0.9), snow);
+            if (k.fall.x > 0 && n.y > 0.7 && dist < 20 && wet > 0.1)  // splashes
+                c += dot(day, float3(0.3333)) * rings(p.xz + u.p6.xy, u.p6.z, k.fall.x).z * 0.25 * wet * (1 - dist / 20);
+        }
         float3 base = c;
         c *= l.a;
+        if (waterPx) c = toDisplay(toLinear(c) * hue);
+        // water swallows red first: deep floors turn blue-green, shallows stay clear
+        if (waterPx && u.p12.z > 0 && u.p5.w < 0.5 && !isSky(d)) {
+            float under = max(length(unproject(u, uv, d)) - dist, 0.0);
+            float3 left = exp(-float3(0.22, 0.055, 0.04) * under * u.p12.z);
+            float3 glow = float3(0.004, 0.030, 0.040) * (0.25 + 2 * luma(u.sunColor.rgb) * r.a);
+            c = toDisplay(toLinear(c) * left + glow * (1 - left));
+        }
         if (u.p1.y > 0.5 && u.sunColor.w > 0.5) {
             // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
             float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
@@ -1617,14 +1818,61 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
         c = mix(base, c, near);
     }
+    // past the traced distance the sun still has its colour and clouds still shade the land
+    float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
+    if (dist >= 0) c = mix(c, toDisplay(toLinear(c) * hue), 0.6 * far);  // closer by, bounce light does this
+    if (dist >= 0 && air && k.sky.x > 0.5 && u.sunColor.w > 0.5 && u.p1.y > 0.5) {
+        float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
+        c *= 1 - far * strength * (1 - cloudy * u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3));
+    }
     if (glass) {
         float nv = saturate(dot(normalize(pane.xyz), -normalize(unproject(u, uv, 0.5))));
         float3 E = min(envBRDF(float3(0.04), 0.02, nv) * u.p2.y, 1.0);
         c = toDisplay(toLinear(c) * (1 - E) + spec.read(paneAt).rgb * E);
     }
-    if (u.p2.w > 0) c += bloom.sample(sm, uv).rgb * u.p2.w;
+    if (air && (k.sky.x > 0.5 || k.fog.x > 0.5)) {
+        float3 look = normalize(unproject(u, uv, 0.5)), lin = toLinear(c);
+        // the sea writes no depth: fade it at the distance of its surface, not of the floor or of nothing at all
+        if (look.y < -1e-3 && k.cam.y > 63 && k.cam.y < k.cloud.z) {
+            float sea = (62.9 - k.cam.y) / look.y;
+            dist = dist < 0 ? sea : min(dist, sea);
+        }
+        if (k.sky.x > 0.5 && dist >= 0) {
+            // clouds lower than the peaks, or below someone flying
+            float cd = k.cloud.x > 0.5 ? cloudDist.sample(lutSampler, uv).r : 1e5;
+            if (cd < dist) {
+                float4 cloud = clouds.sample(lutSampler, uv);
+                float in = smoothstep(0.0, 24.0, dist - cd);
+                if (cloud.a >= 0) lin = mix(lin, lin * cloud.a + filmic(cloud.rgb), in);
+            }
+            // air between here and there takes on the sky's colour; the last blocks of the world vanish into it
+            float left = exp(-dist * k.haze.y) * (1 - smoothstep(0.72, 0.98, dist / k.haze.z));
+            float3 behind = filmic(skyView.sample(panorama, skyUv(look)).rgb);
+            // under a closed sky that is the colour of the clouds, not the blue above them
+            behind = mix(behind, skyMap.sample(panorama, skyUv(normalize(float3(look.x, max(look.y, 0.03), look.z)))).rgb, saturate(k.weather.x * 1.4));
+            lin = mix(behind, lin, left);
+        }
+        if (k.fog.x > 0.5) {  // quarter size: take the texels lying at this depth
+            float2 fsize = float2(fog.get_width(), fog.get_height()), fat = uv * fsize - 0.5, ff = fract(fat);
+            float4 sum = 0;
+            float fw = 0, mine = dist < 0 ? 192 : min(dist, 192.0);
+            for (int i = 0; i < 4; i++) {
+                int2 o = int2(i & 1, i >> 1);
+                float2 q = (clamp(floor(fat) + float2(o), 0, fsize - 1) + 0.5) / fsize;
+                float qd = depthTex.read(uint2(q * float2(out.get_width(), out.get_height())));
+                float there = isSky(qd) ? 192 : min(length(unproject(u, q, qd)), 192.0);
+                float w = ((o.x ? ff.x : 1 - ff.x) * (o.y ? ff.y : 1 - ff.y) + 1e-3) * (exp(-abs(there - mine) / (0.1 * mine + 0.5)) + 1e-4);
+                sum += fog.sample(lutSampler, q) * w;
+                fw += w;
+            }
+            sum /= fw;
+            lin = lin * sum.a + sum.rgb;
+        }
+        c = toDisplay(lin);
+    }
+    if (u.p2.w > 0) c += bloom.sample(sm, uv).rgb * u.p2.w * (k.sky.x > 0.5 ? saturate(1 - c) : float3(1));
     // light shafts: walk towards the sun and count how much open sky lies on the way
-    if (u.p7.z > 0 && u.sunColor.w > 0.5 && u.p5.w < 0.5) {
+    if (u.p7.z > 0 && u.sunColor.w > 0.5 && u.p5.w < 0.5 && !(k.fog.x > 0.5 && k.haze.x > 0.5)) {  // unless they are traced
         float4 clip = u.viewProj * float4(u.sunDir.xyz, 0);
         if (clip.w > 0) {
             float2 sun = clip.xy / clip.w * 0.5 + 0.5;
@@ -1642,7 +1890,10 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     }
     c *= u.p3.y;
     // the picture is already display-ready: only roll off the highlights, leave midtones alone
-    if (u.p3.w > 0.5) c = select(c, 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)), c > 0.8);
+    if (u.p3.w > 1.5) {  // ACES, Narkowicz's fit, scaled so mid grey stays where it was
+        float3 x = toLinear(c) * 0.62;
+        c = toDisplay(saturate(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)));
+    } else if (u.p3.w > 0.5) c = select(c, 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)), c > 0.8);
     c = mix(float3(dot(c, float3(0.2126, 0.7152, 0.0722))), c, u.p3.z);
     c = (c - 0.5) * u.p5.y + 0.5;
     float2 q = uv - 0.5;
@@ -1880,7 +2131,7 @@ static float3 rnd3(uint n) {
     return float3(a >> 8, b >> 8, c >> 8) / 16777216.0;
 }
 
-vertex Splash dropVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+vertex Splash dropVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(9)]],
                          uint vid [[vertex_id]], uint iid [[instance_id]]) {
     uint which = iid >> 16, i = iid & 0xffffu, kind;
     constant FluidEvent& e = f.ev[which];
@@ -1975,7 +2226,7 @@ vertex Splash dropVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f 
 constant uint CROWN_AROUND = 64, CROWN_UP = 8;  // also in metalrt.mm
 
 // the sheet of fluid thrown up around the cavity
-vertex Splash crownVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+vertex Splash crownVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(9)]],
                           uint vid [[vertex_id]], uint which [[instance_id]]) {
     constant FluidEvent& e = f.ev[which];
     bool lava = e.a.z == 1;
@@ -2005,7 +2256,7 @@ vertex Splash crownVertex(constant Uniforms& u [[buffer(0)]], constant Fluids& f
     return o;
 }
 
-fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(8)]],
+fragment float4 splashFragment(Splash in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Fluids& f [[buffer(9)]],
                                texture2d<float, access::sample> picture [[texture(0)]],
                                depth2d<float, access::read> depthTex [[texture(1)]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);

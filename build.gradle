@@ -24,16 +24,17 @@ dependencies {
 def nativeDir = layout.buildDirectory.dir('natives')
 
 // The shader is also compiled at runtime; this offline pass only fails the build early on errors.
-def shaderCheck = { String task, String name ->
+def shaderCheck = { String task, String name, String... with ->
     tasks.register(task, Exec) {
-        inputs.file "src/main/native/${name}.metal"
+        inputs.files "src/main/native/${name}.metal", with.collect { "src/main/native/${it}.metal" }
         outputs.file nativeDir.map { it.file("check/${name}.air") }
         doFirst { nativeDir.get().dir('check').asFile.mkdirs() }
-        commandLine 'xcrun', '--sdk', 'macosx', 'metal', '-std=metal4.1', '-Werror', '-c', "src/main/native/${name}.metal",
+        commandLine 'xcrun', '--sdk', 'macosx', 'metal', '-std=metal4.1', '-Werror', '-c',
+                *with.collectMany { ['-include', "src/main/native/${it}.metal"] }, "src/main/native/${name}.metal",
                 '-o', nativeDir.get().file("check/${name}.air").asFile.path
     }
 }
-shaderCheck('checkShaders', 'rt')
+shaderCheck('checkShaders', 'cinematic', 'rt')  // cinematic.metal is appended to rt.metal
 shaderCheck('checkAcousticShader', 'acoustics')
 
 tasks.register('compileNative', Exec) {
@@ -52,6 +53,7 @@ processResources {
     dependsOn 'checkShaders', 'checkAcousticShader'
     from(tasks.named('compileNative'))
     from('src/main/native/rt.metal')
+    from('src/main/native/cinematic.metal')
     from('src/main/native/acoustics.metal')
     inputs.property 'version', project.version
     filesMatching('fabric.mod.json') { expand version: project.version }
@@ -70,6 +72,21 @@ tasks.register('buildAcousticTest', Exec) {
 tasks.register('testAcoustics', Exec) {
     dependsOn 'buildAcousticTest'
     commandLine nativeDir.get().file('test/acoustics_test').asFile.path, 'src/main/native/acoustics.metal'
+}
+
+// Sky and clouds rendered without the game; writes build/sky.png to look at.
+tasks.register('buildCinematicTest', Exec) {
+    inputs.file 'src/test/native/cinematic_test.mm'
+    outputs.file nativeDir.map { it.file('test/cinematic_test') }
+    doFirst { nativeDir.get().dir('test').asFile.mkdirs() }
+    commandLine 'xcrun', '--sdk', 'macosx', 'clang++', '-arch', 'arm64', '-std=c++17', '-fobjc-arc', '-O2', '-Wall',
+            '-framework', 'Metal', '-framework', 'Foundation', '-framework', 'CoreGraphics', '-framework', 'ImageIO',
+            'src/test/native/cinematic_test.mm', '-o', nativeDir.get().file('test/cinematic_test').asFile.path
+}
+tasks.register('testCinematic', Exec) {
+    dependsOn 'buildCinematicTest'
+    commandLine nativeDir.get().file('test/cinematic_test').asFile.path, 'src/main/native/rt.metal',
+            'src/main/native/cinematic.metal', 'build/sky.png'
 }
 
 loom.runs.configureEach {
