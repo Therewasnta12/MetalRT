@@ -38,6 +38,7 @@ static std::vector<uint32_t> gPendingQuads;
 // quads are solid, how many glass (the rest is water), first quad in the sent corners or -1 if they are unchanged
 static const int kSection = 11;
 static std::vector<int32_t> gPendingSections;
+static std::vector<int32_t> gBuiltSections;  // the table gAccel was built from, as geometryOf() returns it
 struct Blas {
     int32_t version;
     id<MTLAccelerationStructure> accel[3];  // solid, glass, water; nil where there is none
@@ -225,6 +226,24 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
 
 // Built with the classic API: M1 and M2 refuse Metal 4 structure builds, but their Metal 4 queue can trace these.
 // One structure per chunk section, so a change only rebuilds that section, plus a small instance structure over them.
+// The table without the column that only says where new corners were sent.
+static std::vector<int32_t> geometryOf(std::vector<int32_t> rows) {
+    for (size_t i = kSection - 1; i < rows.size(); i += kSection) rows[i] = -1;
+    return rows;
+}
+
+// Only light or colour changed: new quad data for the structures we have. False when they must be built again.
+static bool refreshMaterials() {
+    if (!gAccel || geometryOf(gPendingSections) != gBuiltSections) return false;
+    Timed timed{"cpu.refreshMaterials"};
+    // a new buffer: frames in flight still read the old one, and keep it alive
+    id<MTLBuffer> data = [gDevice newBufferWithBytes:gPendingQuads.data() length:gPendingQuads.size() * 4 options:MTLResourceStorageModeShared];
+    if (!data) return false;
+    gQuads = data;
+    gPendingVerts.clear();
+    return true;
+}
+
 static void buildScene(id<MTLCommandBuffer> cb) {
     Timed timed{"cpu.buildScene"};
     gPending = false;
@@ -344,10 +363,10 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     gSceneResident = [gDevice newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
     for (id<MTLAllocation> a in used) [gSceneResident addAllocation:a];
     [gSceneResident addAllocation:accel];
-    [gSceneResident addAllocation:data];
     [gSceneResident commit];
     gAccel = accel;
     gQuads = data;
+    gBuiltSections = geometryOf(gPendingSections);
 }
 
 // Entities move every frame, so they get a small structure of their own that only sun rays look at.
@@ -933,6 +952,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
         // With nothing to build there is nothing to submit there, and no hand-over between the queues to pay for.
         static bool placeholder = false;  // buildEntities has made its empty structure
+        if (gPending && refreshMaterials()) gPending = false;
         bool building = gPending || !gEntityVerts.empty() || !placeholder;
         id<MTLCommandBuffer> build = building ? [gQueue commandBuffer] : nil;
         if (gPending) buildScene(build);
@@ -998,6 +1018,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [f.resident removeAllAllocations];
         for (id<MTLAllocation> a in keep) [f.resident addAllocation:a];
         [f.resident addAllocation:f.constants];
+        [f.resident addAllocation:gQuads];
         [f.resident commit];
         f.keep = @[ keep, gUsed, gAccel, gQuads, gSceneResident, upscale ? gScaler : (id)NSNull.null ];
 
