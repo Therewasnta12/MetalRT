@@ -46,14 +46,14 @@ struct Hit {
     float3 n;
     float3 albedo;
     float rough, metal, emit;
-    bool water, leaves, glass;
+    bool water, leaves, glass, ice;
 };
 
 constant float3 FACE_N[6] = {float3(0, -1, 0), float3(0, 1, 0), float3(0, 0, -1),
                              float3(0, 0, 1), float3(-1, 0, 0), float3(1, 0, 0)};
 
 static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool seeGlass = false, uint mask = 0xFF) {
-    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false};
+    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false, false};
     intersector<triangle_data, instancing> it;
     it.assume_geometry_type(geometry_type::triangle);
     it.force_opacity(forced_opacity::opaque);
@@ -79,6 +79,7 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool s
         h.emit = m.z;
         h.water = water;
         h.glass = glass;
+        h.ice = (flags & 64) != 0;
         h.leaves = (flags & 16) != 0;
         return h;
     }
@@ -367,10 +368,10 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // Snap to the exact block face with a ray from the eye: normals guessed from depth are wrong on outlines,
     // edges and far blocks, and crawl as you move.
     float slack = 0.01 * dist + 0.08;
-    // water doesn't write depth, so this ray also finds a surface in front of what the depth buffer saw
+    // water and ice don't write depth, so this ray also finds a surface in front of what the depth buffer saw
     bool seeWater = u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5;
     Hit surf = trace(s, u.camOff.xyz, v, dist + slack, !seeWater);
-    if (surf.hit && surf.water && surf.t < dist - 0.05) {
+    if (surf.hit && (surf.water || surf.ice) && surf.t < dist - 0.05) {
         dist = surf.t;
         p = u.camOff.xyz + v * dist;
         n = dot(surf.n, v) > 0 ? -surf.n : surf.n;
@@ -508,8 +509,8 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
 
     outLight.write(float4(finite(gi), ao), id);
     outRefl.write(float4(0, 0, 0, sun), id);
-    // the normal's length tags the material: 2 water, 3 metal, 4 glowing
-    float tag = water ? 2 : surf.hit && surf.emit > 0 ? 4 : surf.hit && metal > 0.5 && u.p2.x > 0.5 && u.p2.z > 0.5 ? 3 : 1;
+    // the normal's length tags the material: 1.25 ice, 2 water, 3 metal, 4 glowing
+    float tag = water ? 2 : surf.hit && surf.emit > 0 ? 4 : surf.hit && metal > 0.5 && u.p2.x > 0.5 && u.p2.z > 0.5 ? 3 : surf.hit && surf.ice ? 1.25 : 1;
     outGeom.write(float4(n * tag, dist), id);
     outMat.write(float4(albedo, shiny ? rough : 1.0), id);
 }
@@ -1039,7 +1040,9 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             around += luma(scene.read(uint2(clamp(int2(id) + step, int2(0), int2(out.get_width(), out.get_height()) - 1))).rgb);
         }
         float detail = clamp(luma(src.rgb) / max(around / 4, 0.02), 0.8, 1.2);
-        float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(0.04);
+        bool isIce = !waterPx && tag > 1.15 && tag < 1.4;
+        // ice mirrors more than the real 2% on purpose: bright as it is, a physical reflection barely shows
+        float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(isIce ? 0.25 : 0.04);
         float3 E = envBRDF(f0, rough, nv);
         // the setting scales what is reflected, never past returning all the light, and keeps the hue
         // below 100% a metal's strength is its mix weight alone, or it would be dimmed twice
