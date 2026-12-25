@@ -9,6 +9,10 @@ public class RtGameTest implements FabricClientGameTest {
     @Override
     public void runTest(ClientGameTestContext context) {
         if (System.getenv("METALRT_PROFILE") != null || System.getenv("METALRT_CINE") != null) return;  // other tests own those runs
+        if (System.getenv("METALRT_EXCLUSIVE") != null) {
+            exclusive(context);
+            return;
+        }
         // reflections are judged at the settings most likely to show their faults
         Config.set("renderScale", 2);
         Config.set("rays", 3);
@@ -163,6 +167,108 @@ public class RtGameTest implements FabricClientGameTest {
                 context.waitTicks(100);
                 shot(context, "dim-" + dimension);
             }
+        }
+    }
+
+    /** METALRT_EXCLUSIVE=1: the same views with ray tracing off, on, and on with exclusive lighting. */
+    private static void exclusive(ClientGameTestContext context) {
+        // judged as played, not at the defaults' quarter-resolution rays
+        Config.set("renderScale", 1);
+        Config.set("denoise", 5);
+        Config.set("temporal", 97);
+        Config.set("aaMode", 1);
+        context.getInput().resizeWindow(1708, 960);
+        try (TestSingleplayerContext world = context.worldBuilder().create()) {
+            var server = world.getServer();
+            for (String c : new String[] {"gamemode spectator @a", "time set 3000",
+                    "fill -14 -61 -2 14 -61 26 minecraft:smooth_stone", "fill -5 -61 8 -1 -61 14 minecraft:water",
+                    "fill -8 -60 18 8 -55 18 minecraft:oak_planks", "fill 4 -60 8 4 -57 13 minecraft:red_wool",
+                    "fill 6 -60 4 8 -58 4 minecraft:glass", "setblock -7 -60 10 minecraft:glowstone",
+                    "summon minecraft:cow 1 -60 8 {NoAI:1b}", "fill 9 -61 8 12 -61 14 minecraft:lava",
+                    "fill 20 -61 0 30 -56 10 minecraft:deepslate hollow", "setblock 25 -60 8 minecraft:torch",
+                    "tp @a 0 -57 -4 0 24"}) {
+                server.runCommand(c);
+            }
+            context.waitTicks(200);
+            for (var view : new String[][] {{"day", "3000", "0 -57 -4 0 24"}, {"far", "6000", "0 -45 -40 0 20"},
+                    {"cave", "6000", "22 -58 2 -60 20"}, {"night", "18000", "0 -57 -4 0 24"}}) {
+                server.runCommand("time set " + view[1]);
+                server.runCommand("tp @a " + view[2]);
+                for (int mode = 0; mode < 3; mode++) {
+                    Config.set("enabled", mode == 0 ? 0 : 1);
+                    Config.set("exclusive", mode == 2 ? 1 : 0);
+                    context.waitTicks(80);
+                    String name = view[0] + new String[] {"-off", "-rt", "-exclusive"}[mode];
+                    System.out.println("MetalRT exclusive " + name + ": RT " + (mode == 0 ? 0 : Native.gpuMillis()) + " ms, "
+                            + context.computeOnClient(mc -> mc.getFps()) + " fps");
+                    shot(context, name);
+                }
+            }
+            // the first frames after a switch must not show the other mode
+            server.runCommand("time set 3000");
+            Config.set("enabled", 1);
+            context.waitTicks(80);
+            for (int to : new int[] {0, 1}) {
+                Config.set("exclusive", to);
+                context.waitTicks(1);
+                shot(context, "switch-to-" + to);
+                context.waitTicks(40);
+            }
+            // the same shadow edge with sun rays as coarse as the others, then one per screen pixel
+            server.runCommand("tp @a 0 -57 -4 0 24");
+            Config.set("renderScale", 2);
+            for (int sharp : new int[] {0, 2}) {
+                Config.set("sunRes", sharp);
+                for (int excl : new int[] {0, 1}) {
+                    Config.set("exclusive", excl);
+                    context.waitTicks(80);
+                    shot(context, "sunres" + sharp + "-excl" + excl);
+                    System.out.println("MetalRT exclusive sunres" + sharp + ": RT " + Native.gpuMillis() + " ms");
+                }
+            }
+            Config.set("renderScale", 1);
+            // at the usual ray resolution: full-rate sun rays, then MetalFX against our own denoiser, still and turning
+            Config.set("sunRes", 2);
+            context.waitTicks(80);
+            System.out.println("MetalRT exclusive half-rays fullsun: RT " + Native.gpuMillis() + " ms");
+            Config.set("sunRes", 0);
+            Config.set("exclusive", 0);
+            for (String view : new String[] {"tp @a 0 -57 -4 0 24", "tp @a 22 -58 2 -60 20"}) {
+                server.runCommand(view);
+                for (int mfx = 0; mfx < 2; mfx++) {
+                    Config.set("mfxDenoise", mfx);
+                    context.waitTicks(100);
+                    String name = (view.contains("22 ") ? "cave" : "day") + "-mfx" + mfx;
+                    shot(context, name);
+                    System.out.println("MetalRT exclusive " + name + ": RT " + Native.gpuMillis() + " ms");
+                    for (int turn = 0; turn < 8; turn++) {
+                        server.runCommand("execute as @a at @s run tp @s ~ ~ ~ ~3 ~");
+                        context.waitTicks(1);
+                    }
+                    shot(context, name + "-turning");
+                    server.runCommand(view);
+                }
+            }
+            Config.set("mfxDenoise", 0);
+            for (int i = 0; i < 20; i++) {
+                Config.set("exclusive", i & 1);
+                Config.set("enabled", i % 5 == 4 ? 0 : 1);
+                context.waitTicks(2);
+            }
+            Config.set("enabled", 1);
+            Config.set("exclusive", 1);
+            Config.set("emergency", 1);
+            context.waitTicks(40);
+            shot(context, "exclusive-emergency");
+            Config.set("emergency", 0);
+            server.runCommand("time set 3000");
+            server.runCommand("weather rain");
+            context.waitTicks(200);
+            shot(context, "exclusive-rain");
+            Config.set("exclusive", 0);
+            context.waitTicks(80);
+            shot(context, "rt-rain");
+            if (MetalRT.hasFailed()) throw new AssertionError("MetalRT disabled itself");
         }
     }
 

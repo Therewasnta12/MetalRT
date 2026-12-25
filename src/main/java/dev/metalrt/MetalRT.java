@@ -46,6 +46,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private final Matrix4f viewProj = new Matrix4f(), prevViewProj = new Matrix4f();
     private final double[] prevCamera = new double[3];
     private FrameContext frame;
+    private Long terrainPipeline;
+    private boolean recorded, wasRecorded;
     private String shader;
     private boolean failed, historyValid;
     private int frameIndex;
@@ -308,6 +310,39 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     @Override
     public void onFrameBegin(FrameContext ctx) {
         frame = ctx;
+        recorded = false;
+    }
+
+    /** Exclusive lighting: the terrain is drawn by a pipeline that lets the composite take vanilla's light out. */
+    @Override
+    public long terrainPipelineOverride(int pass) {
+        if (pass != PASS_OPAQUE || !Config.on("exclusive") || !Config.on("lamps") || !Config.on("giOn")
+                || Config.get("shadows") == 0
+                || !mesher.hasScene || !isActive()) return 0;
+        try {
+            if (terrainPipeline == null) terrainPipeline = Native.terrainPipeline(colorTexture(), Native.recordSource());
+            return terrainPipeline;
+        } catch (Throwable t) {
+            terrainPipeline = 0L;  // MetalRender's own pipeline stays in use
+            LOG.error("MetalRT exclusive lighting unavailable", t);
+            return 0;
+        }
+    }
+
+    @Override
+    public void onTerrainEncoder(long encoder, int pass, int width, int height) {
+        if (pass != PASS_OPAQUE || terrainPipelineOverride(pass) == 0) return;
+        try {
+            Native.bindRecord(encoder, colorTexture());
+            recorded = true;
+        } catch (ReflectiveOperationException e) {
+            fail(e.toString());
+        }
+    }
+
+    private static long colorTexture() throws ReflectiveOperationException {
+        Object color = unwrap(Minecraft.getInstance().gameRenderer.mainRenderTarget().getColorTexture(), "MetalTexture");
+        return (long) call(color, "handle");
     }
 
     @Override
@@ -403,7 +438,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
                 uniforms.position(), cine.buffer, 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
                 Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("reflDenoise"),
-                Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader);
+                Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader,
+                new int[] {0, 2, 1}[Config.get("sunRes")]);
         this.context = context;
         colorHandle = (long) call(color, "handle");
         rendered = true;
@@ -431,6 +467,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         // sleeping, /time or a portal: shadows from another sun must not be blended in
         // the clock angle, not the light direction: that flips at every dusk and matches between noon and midnight
         if (level != prevLevel || Math.abs(Math.IEEEremainder(sun.clock - prevSun, Math.PI * 2)) > 0.06) historyValid = false;
+        if (recorded != wasRecorded) historyValid = false;  // never blend the two kinds of lighting
+        wasRecorded = recorded;
         prevLevel = level;
         prevSun = sun.clock;
 
@@ -476,7 +514,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 probe.getValue(EnvironmentAttributes.SKY_LIGHT_FACTOR, ctx.partialTick()));
         put(probe.getValue(EnvironmentAttributes.BLOCK_LIGHT_TINT, ctx.partialTick()), 1);
         put(probe.getValue(EnvironmentAttributes.AMBIENT_LIGHT_COLOR, ctx.partialTick()), 1);
-        put(0, Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
+        put(recorded ? 1 : 0, Config.get("glassRefl"), Config.pct("waterDepth"), Config.get("reflDenoise"));
+        put(Config.on("mfxDenoise") ? 1 : 0, 0, 0, 0);
         prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);
