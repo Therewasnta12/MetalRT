@@ -1,6 +1,8 @@
 // Ray tracing passes, run between MetalRender's world rendering and its hand/GUI rendering.
 #include <atomic>
 #import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #include <jni.h>
 #include <vector>
 #include <unordered_map>
@@ -507,11 +509,66 @@ extern "C" JNIEXPORT void JNICALL JNI(restore)(JNIEnv *, jclass, jlong mrContext
     @autoreleasepool {
         id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
         id<MTL4CommandQueue> queue = color ? frameQueueOf(mrContext, color.device) : nil;
-        if (!queue) return;
+        if (!queue || !gFinal) return;
         submitExtra(queue, @[ color, gFinal ], ^(id<MTL4ComputeCommandEncoder> enc, Frame &f) {
             copy(enc, @[ gFinal ], @[ color ]);
         });
     }
+}
+
+// Emergency Mode: give the memory back. Pipelines and queues stay, so switching on again is immediate.
+extern "C" JNIEXPORT jboolean JNICALL JNI(release)(JNIEnv *, jclass) {
+    @autoreleasepool {
+        // Metal 4 retains nothing: wait, without blocking, until the last frame using these is done
+        if (gFrameDone && gFrameDone.signaledValue < gFrameValue) return false;
+        for (Frame *frames : {gFrames, gExtra})
+            for (int i = 0; i < (frames == gFrames ? 3 : 6); i++) {
+                frames[i].keep = nil;
+                [frames[i].resident removeAllAllocations];
+                [frames[i].resident commit];
+            }
+        gAccel = nil;
+        gQuads = nil;
+        gUsed = nil;
+        gSceneResident = nil;
+        gSections.clear();
+        gPendingVerts.clear();
+        gPendingQuads = {};
+        gPendingSections = {};
+        gEntityVerts = {};
+        gEntityPrev = {};
+        gLights = {};
+        gPending = false;
+        gColor = gDepth = gOut = gShadow = gMat = gField = gFinal = gInterp = nil;
+        for (int i = 0; i < 2; i++) gWave[i] = gCount[i] = gMotion[i] = gWorld[i] = gTaa[i] = gBloom[i] = gGeom[i] = gSpecGeom[i] = nil;
+        for (int i = 0; i < 3; i++) gLight[i] = gRefl[i] = nil;
+        for (int i = 0; i < 4; i++) gSpec[i] = nil;
+        gStreak = 0;
+        return true;
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL JNI(gpuLoad)(JNIEnv *, jclass) {
+    @autoreleasepool {
+        int load = -1;
+        io_iterator_t found;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &found) != KERN_SUCCESS) return load;
+        for (io_object_t gpu; (gpu = IOIteratorNext(found)); IOObjectRelease(gpu)) {
+            NSDictionary *stats = CFBridgingRelease(IORegistryEntryCreateCFProperty(gpu, CFSTR("PerformanceStatistics"),
+                                                                                    kCFAllocatorDefault, 0));
+            NSNumber *used = stats[@"Device Utilization %"];
+            if (used) load = MAX(load, used.intValue);
+        }
+        IOObjectRelease(found);
+        return load;
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL JNI(memoryBytes)(JNIEnv *, jclass) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (jlong)info.phys_footprint;
 }
 
 // "name median p95 samples" per line, then clears.
