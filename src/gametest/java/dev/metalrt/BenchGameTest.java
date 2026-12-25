@@ -84,9 +84,16 @@ public class BenchGameTest implements FabricClientGameTest {
             server.runCommand("execute positioned 0 0 0 positioned over world_surface run tp @a ~ ~9 ~ 0 24");
             context.waitTicks(500);  // the mesher has to see every section once
             measure(context, "terrain");
+            apply("renderScale=1");
+            measure(context, "terrain scale 1");
+            context.getInput().resizeWindow(2560, 1600);
+            apply("renderScale=2");
+            measure(context, "terrain 2560x1600");
+            context.getInput().resizeWindow(1708, 960);
+            context.waitTicks(20);
             shots(context, "terrain");
-            withoutRt(context, "terrain");
             if (System.getenv("METALRT_AB") != null) return;  // a quick shader comparison
+            withoutRt(context, "terrain");
             if (only == null) hall(context, server);
             // flying: how often structures are rebuilt
             server.runCommand("tp @a 0 90 0 0 24");

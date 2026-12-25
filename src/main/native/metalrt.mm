@@ -1066,6 +1066,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             if (gProfile) {
                 static double lastEnd = 0, lastStart = 0;  // seconds, GPU clock
                 sample("total.commit", gGpuMs);
+                sample("mem.metal.MB", gDevice.currentAllocatedSize / 1048576.0);  // the whole game's
                 if (lastEnd) sample("gpu.between", (done.GPUStartTime - lastEnd) * 1000), sample("gpu.period", (done.GPUStartTime - lastStart) * 1000);
                 lastEnd = done.GPUEndTime;
                 lastStart = done.GPUStartTime;
