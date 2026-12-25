@@ -10,7 +10,7 @@ struct Uniforms {
     float4x4 prevViewProj;
     float4 camOff;      // xyz camera in mesh space, w frame index
     float4 prevCamOff;  // xyz, w 1 = drop history
-    float4 sunDir;      // xyz
+    float4 sunDir;      // xyz towards the sun or moon, w 1 = moon
     float4 sunColor;    // rgb, w has sky
     float4 skyColor;    // rgb, w sky strength
     float4 p0;          // bounces, samples, aoRadius, aoStrength
@@ -21,7 +21,7 @@ struct Uniforms {
     float4 p5;          // waterReflections, contrast, vignette, eye in water
     float4 p6;          // world wrap x, world wrap z, seconds, shadowMapExtent
     float4 p7;          // waves, caustics, god rays, leaf translucency
-    float4 p8;          // emissive bloom, wave height
+    float4 p8;          // emissive bloom, wave height, shadow rays
     float4 p9;          // water grid: offset from camera, cells moved
     float4 p10;         // water step seconds, sea level ray height, impulse count
     float4 imp[12];     // swimmers: offset from camera, strength, radius
@@ -313,10 +313,10 @@ static float shadowFromMap(constant Uniforms& u, texture2d<float, access::read> 
     float dist = 256 - dot(rel, u.sunDir.xyz);
     float size = map.get_width(), lit = 0;
     // grazing surfaces need more bias, or they shadow themselves
-    float bias = 0.05 + (2 * u.p6.w / size) * (1 + u.p1.z * 3) * 1.5 / max(ndl, 0.2);
+    float bias = 0.05 + (2 * u.p6.w / size) * (1 + min(u.p1.z, 6.0) * 0.5) * 1.5 / max(ndl, 0.2);
     for (int i = -1; i <= 1; i++)
         for (int j = -1; j <= 1; j++) {
-            float2 t = uv * size + float2(i, j) * (0.5 + u.p1.z * 3);
+            float2 t = uv * size + float2(i, j) * (0.5 + min(u.p1.z, 6.0) * 0.5);
             lit += map.read(uint2(clamp(t, 0.0, size - 1))).r > dist - bias ? 1.0 : 0.0;
         }
     return lit / 9;
@@ -466,13 +466,14 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         else if (mode == 1) sun = shadowFromMap(u, smap, from - u.camOff.xyz, max(dot(n, sd), 0.2));
         else {
             // several rays across the sun's disc: all blocked is umbra, some blocked is penumbra
-            float3 side = normalize(cross(sd, float3(0, 0, 1))), up = cross(sd, side);
-            float spread = foliage ? 0 : u.p1.z * 0.1, spin = rnd(seed) * 6.2831853;
-            int count = distant || spread == 0 ? 1 : 4;
+            float3 side, up;
+            sunBasis(sd, side, up);
+            // p1.z 1 is the real sun: a disc 0.265 degrees in radius
+            float spread = foliage ? 0 : u.p1.z * 0.00463, spin = rnd(seed) * 6.2831853;
+            int count = distant || spread == 0 ? 1 : int(u.p8.z);
             float lit = 0;
-            constexpr int order[4] = {0, 3, 1, 2};
             for (int i = 0; i < count; i++) {
-                int k = count == 1 ? 0 : order[i];
+                int k = (i * (count / 2 + 1)) % count;  // consecutive rays land far apart
                 float radius = spread * sqrt((k + rnd(seed)) / count), turn = spin + k * 2.399963;
                 float3 d = normalize(sd + (side * cos(turn) + up * sin(turn)) * radius);
                 Hit block = trace(s, from, d, distant ? 768 : 256, true);
@@ -481,7 +482,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 // from the surface itself, so feet stay attached to their shadow
                 if (v > 0 && hitsEntity(entities, p + n * eps + d * (surf.hit ? 0.0 : 0.15), d)) v = 0;
                 lit += v;
-                if (i == 1 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
+                if (i == 1 && count > 2 && (lit == 0 || lit == 2)) {  // fully lit or fully dark: not an edge, stop early
                     count = 2;
                     break;
                 }
@@ -587,7 +588,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     if (u.p2.z > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
-        Hit pane = trace(s, u.camOff.xyz, look, far, true, true);
+        Hit pane = trace(s, u.camOff.xyz, look, far, false, true);  // water in front wins
         if (pane.hit && pane.glass) {
             float3 gn = dot(pane.n, look) > 0 ? -pane.n : pane.n;
             float3 gp = u.camOff.xyz + look * pane.t + gn * 0.01;
@@ -1006,8 +1007,13 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         float3 base = c;
         c *= l.a;
         if (u.p1.y > 0.5 && u.sunColor.w > 0.5) {
-            float sunAmount = saturate(dot(u.sunColor.rgb, float3(0.333)));
-            c *= 1 - u.p1.w * sunAmount * (1 - r.a);
+            // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
+            float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
+            // that share carries the light's colour (at unchanged luminance) and is lost in shadow
+            float3 chroma = u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3);
+            // no tint where nothing says the sun arrives: shadows off, or a light source (tag 4)
+            float tinted = u.p1.y > 0.5 && dot(nearGeom.xyz, nearGeom.xyz) < 12 ? 1 : 0;
+            c *= 1 - strength * (1 - r.a * mix(float3(1), chroma, tinted));
         }
         c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
         if (waves) {
@@ -1033,10 +1039,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(0.04);
         float3 E = envBRDF(f0, rough, nv);
         // the setting scales what is reflected, never past returning all the light, and keeps the hue
-        float strength = min(u.p2.y * reflFade(rough), 1 / max(max3(E.x, E.y, E.z), 1e-4));
+        // below 100% a metal's strength is its mix weight alone, or it would be dimmed twice
+        float wanted = (isMetal ? max(u.p2.y, 1.0) : u.p2.y) * reflFade(rough);
+        float strength = min(wanted, 1 / max(max3(E.x, E.y, E.z), 1e-4));
         E *= glass ? 0 : strength;
         float3 lit = toLinear(c);
-        if (isMetal) lit = mix(lit, specLight * E, 0.92 * saturate(u.p2.y));
+        if (isMetal) lit = mix(lit, specLight * E, glass ? 0.0 : 0.92 * saturate(u.p2.y));
         else lit = lit * (1 - E) + specLight * E;
         // the sun's highlight: normalised GGX. Water has its own glitter below.
         if (u.p2.z > 0.5 && u.sunColor.w > 0.5 && rough < 0.8 && !(isWater && waves)) {
@@ -1067,7 +1075,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                 float a = saturate(dot(reflect(ray_, gn), u.sunDir.xyz));
                 // wider far away, where a needle-thin spot would only flicker
                 float spot = pow(a, mix(900.0, 150.0, saturate(dist / 192))) * 1.6 + pow(a, 40.0) * 0.18;
-                bool moon = peak <= 0.2;  // moonlight is far dimmer than sunlight, but its glint must still read
+                bool moon = u.sunDir.w > 0.5;  // moonlight is far dimmer than sunlight, but its glint must still read
                 float3 tint = moon ? float3(0.7, 0.8, 1) * 0.8 : u.sunColor.rgb / peak;
                 c += tint * spot * r.a * saturate(peak * 8) * min(u.p2.y, 1.0);
             }
