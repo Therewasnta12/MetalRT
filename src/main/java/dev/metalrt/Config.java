@@ -52,7 +52,8 @@ final class Config {
         slider("farDistance", "Far terrain RT distance", 16, 192, 64, " chunks", "");
         toggle("f3", "Show info in F3", true, "");
         choice("debug", "Debug view", 0, "Show one layer of the effect.",
-                "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials");
+                "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
+                "Interpolated frame");
 
         section = "Global illumination";
         slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion.");
@@ -94,7 +95,11 @@ final class Config {
         slider("bloomThreshold", "Bloom threshold", 30, 100, 80, "%", "Brightness where glow starts.");
 
         section = "Image";
-        toggle("antiAlias", "Anti-aliasing (FXAA)", true, "Smooths jagged edges; costs very little.");
+        toggle("antiAlias", "Anti-aliasing", true, "Smooths jagged edges.");
+        choice("aaMode", "Anti-aliasing mode", 0, "TAA also calms shimmer. FXAA is cheaper and keeps no history.",
+                "FXAA", "TAA");
+        toggle("frameGen", "Frame interpolation", false,
+                "Shows an in-between frame before each real one. Needs VSync; adds a little delay.");
         toggle("tonemap", "Filmic tonemap", false, "");
         slider("exposure", "Exposure", 25, 200, 100, "%", "");
         slider("saturation", "Saturation", 0, 200, 100, "%", "");
@@ -102,6 +107,7 @@ final class Config {
         slider("vignette", "Vignette", 0, 100, 0, "%", "");
 
         section = "Denoiser";
+        toggle("denoiser", "Ray tracing denoiser", true, "Off shows the raw rays.");
         slider("temporal", "Temporal smoothing", 0, 97, 90, "%", "Higher is smoother but trails more.");
         slider("denoise", "Spatial filter passes", 0, 5, 3, "", "");
     }

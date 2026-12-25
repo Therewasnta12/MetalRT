@@ -40,6 +40,12 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private boolean failed, historyValid;
     private int frameIndex;
     private long waveX, waveZ, waveTime;
+    private final Matrix4f cleanViewProj = new Matrix4f(), prevCleanViewProj = new Matrix4f();
+    private float jitterX, jitterY;  // in clip space, applied to the level projection this frame
+    private int jitterFrame;
+    private long context, colorHandle;
+    private boolean rendered, inserted;
+    private int generated;
 
     @Override
     public void onInitializeClient() {
@@ -64,6 +70,9 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             if (!isActive()) return;
             lines.addToGroup(group, "Metal 4 ray tracing, "
                     + new String[] { "full", "half", "quarter" }[Config.get("renderScale")] + " resolution");
+            if (Config.on("frameGen")) lines.addToGroup(group, "Frame interpolation: "
+                    + (!Minecraft.getInstance().options.enableVsync().get() ? "needs VSync"
+                    : String.format(java.util.Locale.ROOT, "%.1f ms", Native.interpMillis())));
             lines.addToGroup(group, mesher.sections + " sections, " + mesher.quads() + " quads, "
                     + Math.round(mesher.reach / 16) + " chunk reach");
         });
@@ -115,6 +124,76 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         return !failed && Config.on("enabled") && Minecraft.getInstance().level != null && MetalRenderApi.isBackendMode();
     }
 
+    private int aaMode() {
+        return Config.on("antiAlias") ? Config.get("aaMode") + 1 : 0;
+    }
+
+    /** TAA needs each frame sampled at a slightly different sub-pixel position. */
+    public static Matrix4f jitter(Matrix4f projection) {
+        var self = instance;
+        if (self == null) return projection;
+        self.jitterX = self.jitterY = 0;
+        if (!self.isActive() || !self.mesher.hasScene || self.aaMode() != 2) return projection;
+        var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        int i = self.jitterFrame++ % 8 + 1;
+        self.jitterX = (halton(i, 2) - 0.5f) * 2 / target.width;
+        self.jitterY = (halton(i, 3) - 0.5f) * 2 / target.height;
+        return new Matrix4f().translation(self.jitterX, self.jitterY, 0).mul(projection);
+    }
+
+    private static float halton(int i, int base) {
+        float f = 1, r = 0;
+        for (; i > 0; i /= base) {
+            f /= base;
+            r += f * (i % base);
+        }
+        return r;
+    }
+
+    /** Called just before the frame is copied to the screen. */
+    public static void beforePresent() {
+        var self = instance;
+        if (self == null) return;
+        Minecraft mc = Minecraft.getInstance();
+        boolean ready = self.rendered && Config.on("frameGen") && self.isActive() && mc.gui.screen() == null;
+        self.rendered = false;
+        // without VSync both frames would be shown at once and the in-between one never seen
+        if (!ready || Config.get("debug") == 7 || !mc.options.enableVsync().get()) return;
+        try {
+            self.flush();
+            self.inserted = Native.interpolate(self.context, self.colorHandle);
+            if (self.inserted) self.generated++;
+        } catch (ReflectiveOperationException e) {
+            self.fail(e.toString());
+        }
+    }
+
+    /** True when the in-between frame was just shown and the real one is ready to follow it. */
+    public static boolean afterPresent() {
+        var self = instance;
+        if (self == null || !self.inserted) return false;
+        self.inserted = false;
+        try {
+            self.flush();
+            Native.restore(self.context, self.colorHandle);
+            return true;
+        } catch (ReflectiveOperationException e) {
+            self.fail(e.toString());
+            return false;
+        }
+    }
+
+    private void flush() throws ReflectiveOperationException {
+        Object device = unwrap(RenderSystem.getDevice(), "MetalDeviceBackend");
+        Object encoder = fieldOfType(device, "MetalCommandEncoderBackend");
+        call(encoder, "endEncoder");
+        call(encoder, "flush");
+    }
+
+    public static int generatedFrames() {
+        return instance == null ? 0 : instance.generated;
+    }
+
     @Override
     public void onFrameBegin(FrameContext ctx) {
         frame = ctx;
@@ -160,7 +239,10 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         entities.collect(ctx.partialTick(), mesher.originX, mesher.originY, mesher.originZ);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
                 uniforms.position(), 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
-                Config.get("denoise"), Config.on("bloom"), Config.on("antiAlias"), shader);
+                Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader);
+        this.context = context;
+        colorHandle = (long) call(color, "handle");
+        rendered = true;
         call(encoder, "invalidateBindings");
         if (error != null) fail(error);
     }
@@ -214,7 +296,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         put(Config.get("reflections"), Config.pct("reflStrength"), Config.get("pbr"),
                 Config.on("bloom") ? Config.pct("bloomStrength") : 0);
         put(Config.pct("bloomThreshold"), Config.pct("exposure"), Config.pct("saturation"), Config.get("tonemap"));
-        put(Config.get("debug"), Config.pct("emissive"), Config.pct("temporal"), mesher.reach);
+        put(Config.get("debug"), Config.pct("emissive"), Config.on("denoiser") ? Config.pct("temporal") : 0, mesher.reach);
         put(Config.get("water"), Config.pct("contrast"), Config.pct("vignette"), level.getFluidState(net.minecraft.core.BlockPos.containing(ctx.cameraX(), ctx.cameraY(),
                 ctx.cameraZ())).is(net.minecraft.tags.FluidTags.WATER) ? 1 : 0);
         // wave phase (world position, wrapped to stay precise), and a shadow map that stays sharp at long range
@@ -223,6 +305,14 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         put(Config.pct("waves"), Config.pct("caustics"), Config.pct("godrays"), Config.pct("sss"));
         put(Config.pct("emissiveBloom"), Config.pct("waveHeight"), 0, 0);
         putWater(level, eyeX, eyeZ);
+        // the same matrix without this frame's jitter, for motion vectors
+        cleanViewProj.translation(-jitterX, -jitterY, 0).mul(viewProj);
+        boolean cut = !historyValid || Math.abs(eyeX - prevCamera[0]) + Math.abs(eyeY - prevCamera[1])
+                + Math.abs(eyeZ - prevCamera[2]) > 8;  // teleports have no motion to follow
+        put(cleanViewProj);
+        put(prevCleanViewProj);
+        put(cut ? 1 : 0, 0, 0, 0);
+        prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);
         prevCamera[0] = eyeX;
