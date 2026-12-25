@@ -90,14 +90,31 @@ public class RtGameTest implements FabricClientGameTest {
             server.runCommand("fill -2 -60 -8 -2 -55 -8 minecraft:white_concrete");
             server.runCommand("tp @a 0 -48 -18 0 35");
             for (var time : new String[][] {{"sunrise", "23450"}, {"morning2", "2000"}, {"noon", "6000"},
-                    {"afternoon", "10000"}, {"sunset", "12550"}, {"midnight", "18000"}}) {
+                    {"afternoon", "10000"}, {"golden", "12000"}, {"sunset", "12550"}, {"midnight", "18000"}}) {
                 server.runCommand("time set " + time[1]);
                 context.waitTicks(40);
                 shot(context, "day-" + time[0]);
+                Config.set("enabled", 0);
+                context.waitTicks(5);
+                shot(context, "day-" + time[0] + "-off");
+                Config.set("enabled", 1);
+                context.waitTicks(20);
                 Config.set("debug", 3);
                 shot(context, "day-" + time[0] + "-shadow");
                 Config.set("debug", 0);
             }
+            server.runCommand("time set 12000");
+            Config.set("dynamicSun", 0);
+            context.waitTicks(40);
+            shot(context, "day-static");
+            Config.set("dynamicSun", 1);
+            Config.set("shadows", 0);
+            context.waitTicks(40);
+            shot(context, "day-noshadows");
+            Config.set("shadows", 1);
+            context.waitTicks(40);
+            shot(context, "day-map");
+            Config.set("shadows", 2);
             server.runCommand("time set 6000");
             server.runCommand("weather rain");
             context.waitTicks(200);

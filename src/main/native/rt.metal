@@ -1008,11 +1008,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         c *= l.a;
         if (u.p1.y > 0.5 && u.sunColor.w > 0.5) {
             // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
-            float strength = 1 - pow(1 - min(u.p1.w, 0.99), dot(u.sunColor.rgb, float3(0.333)));
+            float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
             // that share carries the light's colour (at unchanged luminance) and is lost in shadow
             float3 chroma = u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3);
-            float facing = saturate(dot(normalize(nearGeom.xyz), u.sunDir.xyz) * 2);
-            c *= 1 - strength * (1 - r.a * mix(float3(1), chroma, facing));
+            // no tint where nothing says the sun arrives: shadows off, or a light source (tag 4)
+            float tinted = u.p1.y > 0.5 && dot(nearGeom.xyz, nearGeom.xyz) < 12 ? 1 : 0;
+            c *= 1 - strength * (1 - r.a * mix(float3(1), chroma, tinted));
         }
         c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
         if (waves) {

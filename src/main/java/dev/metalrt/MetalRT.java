@@ -250,7 +250,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     }
 
     private ClientLevel prevLevel;
-    private double[] prevSun = {0, 1, 0};
+    private double prevSun;
 
     private void fillUniforms(FrameContext ctx, ClientLevel level) {
         viewProj.set(ctx.projection()).mul(new Matrix4f().set(ctx.modelView()));
@@ -267,9 +267,10 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         double camX = eyeX - mesher.originX, camY = eyeY - mesher.originY, camZ = eyeZ - mesher.originZ;
         Sun sun = sun(level, ctx.partialTick());
         // sleeping, /time or a portal: shadows from another sun must not be blended in
-        if (level != prevLevel || sun.x * prevSun[0] + sun.y * prevSun[1] + sun.z * prevSun[2] < 0.998) historyValid = false;
+        // the clock angle, not the light direction: that flips at every dusk and matches between noon and midnight
+        if (level != prevLevel || Math.abs(Math.IEEEremainder(sun.clock - prevSun, Math.PI * 2)) > 0.06) historyValid = false;
         prevLevel = level;
-        prevSun = new double[] {sun.x, sun.y, sun.z};
+        prevSun = sun.clock;
 
         put((float) camX, (float) camY, (float) camZ, frameIndex++ & 0xffff);
         put((float) (prevCamera[0] - mesher.originX), (float) (prevCamera[1] - mesher.originY),
@@ -311,7 +312,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     }
 
     /** The light in the sky: sun or moon direction and colour, and what rays that escape the world see. */
-    private record Sun(double x, double y, double z, boolean night, boolean present, float r, float g, float b,
+    private record Sun(double x, double y, double z, double clock, boolean night, boolean present, float r, float g, float b,
                        float skyR, float skyG, float skyB) {
     }
 
@@ -321,21 +322,24 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         // Nether and End have no sun or moon: escaping rays see their fog colour
         if (!type.hasSkyLight() || type.skybox() != DimensionType.Skybox.OVERWORLD) {
             var fog = probe.getValue(EnvironmentAttributes.FOG_COLOR, partialTick);
-            return new Sun(0, 1, 0, false, false, 0, 0, 0, fog.x(), fog.y(), fog.z());
+            return new Sun(0, 1, 0, 0, false, false, 0, 0, 0, fog.x(), fog.y(), fog.z());
         }
         // the angles vanilla draws the sun and moon with: -sin is east (+X), cos is up
         double sunAt = Math.toRadians(probe.getValue(EnvironmentAttributes.SUN_ANGLE, partialTick));
         boolean night = Math.cos(sunAt) <= 0;
         double angle = night ? Math.toRadians(probe.getValue(EnvironmentAttributes.MOON_ANGLE, partialTick)) : sunAt;
-        boolean dynamic = Config.on("dynamicSun");
-        if (!dynamic) angle = 0;
         double tilt = Math.toRadians(Config.get("sunAngle"));
         double x = -Math.sin(angle), y = Math.cos(angle) * Math.cos(tilt), z = Math.cos(angle) * Math.sin(tilt);
 
         double up = Math.max(y, 0);
+        if (!Config.on("dynamicSun")) {  // overhead light; colour and strength still follow the clock
+            x = 0;
+            y = Math.cos(tilt);
+            z = Math.sin(tilt);
+        }
         double clear = (1 - 0.7 * level.getRainLevel(partialTick)) * (1 - 0.6 * level.getThunderLevel(partialTick));
         // nothing at the horizon, so the hand-over from sun to moon has no jump
-        double rise = Math.clamp(up / 0.12, 0, 1);
+        double rise = Math.clamp(up / 0.05, 0, 1);
         float r, g, b;
         if (night) {
             int phase = probe.getValue(EnvironmentAttributes.MOON_PHASE, partialTick).index();
@@ -354,7 +358,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         }
         var sky = probe.getValue(EnvironmentAttributes.SKY_COLOR, partialTick);
         // a floor of night glow, or escaping rays see pure black
-        return new Sun(x, y, z, night, true, r, g, b,
+        return new Sun(x, y, z, sunAt, night, true, r, g, b,
                 Math.max(sky.x(), 0.03f), Math.max(sky.y(), 0.05f), Math.max(sky.z(), 0.10f));
     }
 
