@@ -144,8 +144,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             lines.addToGroup(group, "Metal 4 ray tracing, "
                     + new String[] { "full", "half", "quarter" }[Config.get("renderScale")] + " resolution");
             if (Config.on("frameGen")) lines.addToGroup(group, "Frame interpolation: "
-                    + (!Minecraft.getInstance().options.enableVsync().get() ? "needs VSync"
-                    : String.format(java.util.Locale.ROOT, "%.1f ms", Native.interpMillis())));
+                    + String.format(java.util.Locale.ROOT, "%.1f ms", Native.interpMillis()));
             lines.addToGroup(group, mesher.sections + " sections, " + mesher.quads() + " quads, "
                     + Math.round(mesher.reach / 16) + " chunk reach");
         });
@@ -263,11 +262,9 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         var self = instance;
         if (self == null) return;
         self.frames++;
-        Minecraft mc = Minecraft.getInstance();
-        boolean ready = self.rendered && Config.on("frameGen") && self.isActive() && mc.gui.screen() == null;
+        boolean ready = self.rendered && interpolating();
         self.rendered = false;
-        // without VSync both frames would be shown at once and the in-between one never seen
-        if (!ready || Config.get("debug") == 7 || !mc.options.enableVsync().get()) return;
+        if (!ready || Config.get("debug") == 7) return;
         try {
             self.flush();
             self.inserted = Native.interpolate(self.context, self.colorHandle);
@@ -275,6 +272,11 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         } catch (ReflectiveOperationException e) {
             self.fail(e.toString());
         }
+    }
+
+    /** MetalRender drops about half of the extra frames without VSync, so it keeps it on while they are made. */
+    public static boolean interpolating() {
+        return instance != null && Config.on("frameGen") && instance.isActive() && Minecraft.getInstance().gui.screen() == null;
     }
 
     /** True when the in-between frame was just shown and the real one is ready to follow it. */
@@ -609,13 +611,15 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         throw new IllegalStateException("MetalRender " + simpleName + " not found");
     }
 
-    private static Object call(Object o, String name, Object... args) throws ReflectiveOperationException {
-        for (Method m : o.getClass().getDeclaredMethods()) {
+    /** o == null calls one of MetalRender's native functions. */
+    static Object call(Object o, String name, Object... args) throws ReflectiveOperationException {
+        Class<?> type = o != null ? o.getClass() : Class.forName("com.pebbles_boon.metalrender.backend.metal.MetalNative");
+        for (Method m : type.getDeclaredMethods()) {
             if (m.getName().equals(name) && m.getParameterCount() == args.length) {
                 m.setAccessible(true);
                 return m.invoke(o, args);
             }
         }
-        throw new NoSuchMethodException(o.getClass().getName() + "." + name);
+        throw new NoSuchMethodException(type.getName() + "." + name);
     }
 }

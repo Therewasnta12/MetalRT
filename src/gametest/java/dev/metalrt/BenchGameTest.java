@@ -17,7 +17,11 @@ public class BenchGameTest implements FabricClientGameTest {
         if (System.getenv("METALRT_PROFILE") == null || System.getenv("METALRT_CINE") != null && System.getenv("METALRT_BENCH") == null) return;
         apply(BASE);
         context.getInput().resizeWindow(1708, 960);
-        context.runOnClient(mc -> mc.options.renderDistance().set(8));
+        context.runOnClient(mc -> {
+            mc.options.renderDistance().set(8);
+            mc.options.enableVsync().set(false);  // or frame.interval snaps to the display
+            mc.options.framerateLimit().set(260);
+        });
         try (TestSingleplayerContext world = context.worldBuilder().setUseConsistentSettings(false)
                 .adjustSettings(s -> s.setSeed("8675309")).create()) {
             var server = world.getServer();
@@ -34,6 +38,40 @@ public class BenchGameTest implements FabricClientGameTest {
                 fluids(context, server);
                 return;
             }
+            if ("fx".equals(only)) {  // reflection qualities side by side
+                buildHall(context, server);
+                for (int scale : new int[] { 2, 1 })
+                    for (int quality : new int[] { 0, 1, 2 }) {
+                        apply("renderScale=" + scale + " reflQuality=" + quality);
+                        measure(context, "scale " + scale + " reflQuality " + quality);
+                        context.takeScreenshot("fx-scale" + scale + "-q" + quality);
+                    }
+                return;
+            }
+            if ("interp".equals(only)) {  // in-between frames with and without VSync, by MetalRender's own count
+                buildHall(context, server);
+                for (boolean full : new boolean[] { false, true })
+                    for (boolean vsync : new boolean[] { true, false })
+                        for (int on : new int[] { 0, 1 }) {
+                            context.runOnClient(mc -> {
+                                mc.options.fullscreen().set(full);
+                                mc.options.enableVsync().set(vsync);
+                            });
+                            apply("frameGen=" + on);
+                            context.waitTicks(40);
+                            context.runOnClient(mc -> metalRender("nSetPresentationDiagnostics", true));
+                            int before = context.computeOnClient(mc -> MetalRT.generatedFrames());
+                            long start = System.nanoTime();
+                            context.waitTicks(80);
+                            double s = (System.nanoTime() - start) / 1e9;
+                            System.out.printf("INTERP fullscreen=%b vsync=%b on=%d fps=%d generated/s=%.1f %s%n", full, vsync, on,
+                                    context.computeOnClient(mc -> mc.getFps()),
+                                    (context.computeOnClient(mc -> MetalRT.generatedFrames()) - before) / s,
+                                    context.computeOnClient(mc -> metalRender("nPresentationReport")));
+                        }
+                context.runOnClient(mc -> mc.options.fullscreen().set(false));
+                return;
+            }
             if ("smoke".equals(only)) {
                 smoke(context, server);
                 return;
@@ -47,6 +85,8 @@ public class BenchGameTest implements FabricClientGameTest {
             context.waitTicks(500);  // the mesher has to see every section once
             measure(context, "terrain");
             shots(context, "terrain");
+            withoutRt(context, "terrain");
+            if (System.getenv("METALRT_AB") != null) return;  // a quick shader comparison
             if (only == null) hall(context, server);
             // flying: how often structures are rebuilt
             server.runCommand("tp @a 0 90 0 0 24");
@@ -63,7 +103,7 @@ public class BenchGameTest implements FabricClientGameTest {
     /** Every switch still renders: none may turn ray tracing off or break the picture. */
     private static void smoke(ClientGameTestContext context, TestServerContext server) {
         buildHall(context, server);
-        for (String change : new String[] { "renderScale=0", "renderScale=1", "reflections=0", "water=0", "pbr=0", "reflQuality=0",
+        for (String change : new String[] { "renderScale=0", "renderScale=1", "reflections=0", "water=0", "pbr=0", "reflQuality=0", "reflQuality=2",
                 "lamps=0", "lampShadows=4", "shadows=0", "shadows=1", "lightBounces=0", "lightBounces=1", "rays=10", "denoiser=0", "denoise=0",
                 "aaMode=1", "frameGen=1", "antiAlias=0", "bloom=0", "exposure=150", "debug=7", "enabled=0" }) {
             String key = change.split("=")[0];
@@ -199,6 +239,7 @@ public class BenchGameTest implements FabricClientGameTest {
         if (System.getenv("METALRT_AB") != null && System.getenv("METALRT_SHOTS") == null) {  // a quick shader comparison
             Config.set("renderScale", 1);
             measure(context, "hall scale 1");
+            withoutRt(context, "hall");
             return;
         }
         for (int scale : new int[] { 2, 1 }) {
@@ -240,6 +281,24 @@ public class BenchGameTest implements FabricClientGameTest {
         if (System.getenv("METALRT_SHOTS") != null) return;  // pictures only
         context.waitTicks(120);  // the game ticks at most once a frame, so this is at least 120 frames
         report(context, name);
+    }
+
+    private static Object metalRender(String function, Object... args) {
+        try {
+            return MetalRT.call(null, function, args);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /** What the game and MetalRender cost on their own. */
+    private static void withoutRt(ClientGameTestContext context, String name) {
+        if (System.getenv("METALRT_SHOTS") != null) return;
+        apply("enabled=0");
+        context.waitTicks(120);
+        System.out.println("BENCH " + name + " without ray tracing: " + context.computeOnClient(mc -> mc.getFps()) + " fps\nEND");
+        apply("enabled=1");
+        context.waitTicks(400);  // turning it off drops the scene
     }
 
     private static void report(ClientGameTestContext context, String name) {

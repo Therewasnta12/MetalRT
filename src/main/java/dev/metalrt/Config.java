@@ -158,7 +158,8 @@ final class Config {
         toggle("pbr", "PBR materials", true, "Roughness and metalness guessed per block; vanilla has no PBR textures.");
         toggle("pbrPack", "PBR texture pack", false, "New textures and stronger materials for shiny and glowing blocks.");
         slider("reflStrength", "Reflection strength", 0, 300, 100, "%", "100% is physically correct.");
-        choice("reflQuality", "Reflection quality", 1, "High traces reflections at twice the ray resolution.", "Low", "High");
+        choice("reflQuality", "Reflection quality", 1, "High traces reflections at twice the ray resolution. MetalFX traces like Low and upscales the result.",
+                "Low", "High", "MetalFX");
 
         section = "Water and effects";
         slider("waveHeight", "Wave height", 0, 200, 100, "%", "Swells that collide and foam. 0 keeps water flat.");
@@ -205,7 +206,7 @@ final class Config {
         choice("aaMode", "Anti-aliasing mode", 0, "TAA also calms shimmer. FXAA is cheaper and keeps no history.",
                 "FXAA", "TAA");
         toggle("frameGen", "Frame interpolation", false,
-                "Shows an in-between frame before each real one. Needs VSync; adds a little delay.");
+                "Shows an in-between frame before each real one. Syncs to the display while it runs, even with VSync off; adds a little delay.");
         choice("tonemap", "Tone mapping", 0, "Soft only rolls off highlights. ACES adds film contrast.", "Off", "Soft", "ACES");
         slider("exposure", "Exposure", 25, 200, 100, "%", "");
         slider("saturation", "Saturation", 0, 200, 100, "%", "");

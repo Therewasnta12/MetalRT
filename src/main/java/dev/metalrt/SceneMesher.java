@@ -84,7 +84,8 @@ final class SceneMesher {
     private ClientLevel level;
 
     /** What a block state is made of. The same for every block of that state, and slow to find out from its name. */
-    private record Look(String name, boolean glass, boolean ice, boolean leaves, boolean cube, int light, int color) {
+    private record Look(String name, boolean glass, boolean ice, boolean leaves, boolean cube, int light, int color,
+            int props, int waterProps) {
         static Look of(ClientLevel level, BlockState state, BlockPos pos) {
             String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
             int light = state.getLightEmission();
@@ -94,7 +95,8 @@ final class SceneMesher {
             boolean ice = name.equals("ice") || name.equals("frosted_ice");
             return new Look(name, glass, ice, leaves,
                     state.isSolidRender() || leaves || ice || (glass && !name.contains("pane")), light,
-                    Materials.color(name, state.getMapColor(level, pos).col, light));
+                    Materials.color(name, state.getMapColor(level, pos).col, light),
+                    Materials.props(name, false, light), Materials.props(name, true, light));
         }
     }
 
@@ -266,7 +268,7 @@ final class SceneMesher {
                             : !open ? state.getShape(level, pos).toAabbs()
                             : light > 0 ? List.of(new AABB(0.35, 0.35, 0.35, 0.65, 0.65, 0.65)) : List.of();
                     if (!cube && !liquid && boxes.isEmpty()) continue;
-                    int props = Materials.props(name, water, light);
+                    int props = water ? look.waterProps() : look.props();
                     int count = cube || liquid ? 1 : boxes.size(), before = quads;
                     for (int box = 0; box < count; box++)
                         for (Direction dir : DIRECTIONS) {
