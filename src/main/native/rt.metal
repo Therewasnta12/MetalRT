@@ -46,26 +46,27 @@ struct Hit {
     float3 n;
     float3 albedo;
     float rough, metal, emit;
-    bool water, leaves;
+    bool water, leaves, glass;
 };
 
 constant float3 FACE_N[6] = {float3(0, -1, 0), float3(0, 1, 0), float3(0, 0, -1),
                              float3(0, 0, 1), float3(-1, 0, 0), float3(1, 0, 0)};
 
-static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater) {
-    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false};
+static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater, bool seeGlass = false) {
+    Hit h = {false, maxT, float3(0, 1, 0), float3(0), 1, 0, 0, false, false, false};
     intersector<triangle_data, instancing> it;
     it.assume_geometry_type(geometry_type::triangle);
     it.force_opacity(forced_opacity::opaque);
     float tmin = 0.001;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         auto r = it.intersect(ray(o, d, tmin, maxT), s.accel);
         if (r.type == intersection_type::none) return h;
         Quad q = s.quads[r.user_instance_id + r.primitive_id / 2];
         float4 m = unpack_unorm4x8_to_float(q.props);
         uint flags = q.props >> 24;
         bool water = (flags & 1) != 0;
-        if (water && skipWater) {
+        bool glass = (flags & 32) != 0;
+        if ((water && skipWater) || (glass && !seeGlass)) {
             tmin = r.distance + 0.01;
             continue;
         }
@@ -77,6 +78,7 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, bool skipWater) {
         h.metal = m.y;
         h.emit = m.z;
         h.water = water;
+        h.glass = glass;
         h.leaves = (flags & 16) != 0;
         return h;
     }
@@ -106,8 +108,8 @@ static float3 sky(constant Uniforms& u, float3 d) {
     return u.skyColor.rgb * mix(0.35, 1.0, up) * u.skyColor.w;
 }
 
-static float3 shade(constant Uniforms& u, Scene s, float3 p, Hit h) {
-    float3 c = h.albedo * h.emit * 4.0 * u.p4.y;
+static float3 shade(constant Uniforms& u, Scene s, float3 p, Hit h, float emitGain) {
+    float3 c = h.albedo * h.emit * emitGain * u.p4.y;
     float ndl = dot(h.n, u.sunDir.xyz);
     if (u.sunColor.w > 0.5 && ndl > 0 && !trace(s, p + h.n * 0.01, u.sunDir.xyz, 256, true).hit)
         c += h.albedo * u.sunColor.rgb * ndl;
@@ -320,41 +322,28 @@ static float shadowFromMap(constant Uniforms& u, texture2d<float, access::read> 
     return lit / 9;
 }
 
-kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
-                        const device Quad* quads [[buffer(3)]],
-                        depth2d<float, access::read> depthTex [[texture(0)]],
-                        texture2d<float, access::read> smap [[texture(1)]],
-                        texture2d<float, access::write> outLight [[texture(2)]],  // gi rgb, ao
-                        texture2d<float, access::write> outRefl [[texture(3)]],   // refl rgb, sun visibility
-                        texture2d<float, access::write> outGeom [[texture(4)]],   // normal, distance
-                        texture2d<float, access::write> outMat [[texture(5)]],    // albedo, reflectivity
-                        texture2d<float, access::read> color [[texture(6)]],
-                        texture2d<float, access::sample> field [[texture(7)]],
-                        primitive_acceleration_structure entities [[buffer(4)]],
-                        uint2 id [[thread_position_in_grid]]) {
-    Scene s = {accel, quads};
-    float2 size = float2(outLight.get_width(), outLight.get_height());
+struct Surface {
+    Hit surf;
+    float3 p, n, v;
+    float dist, eps, rough, metal;
+    float3 albedo;
+    bool foliage;
+};
+
+// true for sky, and past the distance where the composite has faded every effect out
+static bool skipPixel(constant Uniforms& u, Scene s, float2 uv, float d) {
+    if (isSky(d)) return true;
+    if (length(unproject(u, uv, d)) <= 0.95 * u.p4.w) return false;
+    // water writes no depth: the floor being out of range says nothing about the surface above it
+    float3 look = normalize(unproject(u, uv, d));
+    Hit top = {};
+    if (u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5 && look.y < 0)
+        top = trace(s, u.camOff.xyz, look, 0.95 * u.p4.w, false);
+    return !(top.hit && top.water);
+}
+
+static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::read> depthTex, int2 c, float d) {
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
-    float2 uv = (float2(id) + 0.5) / size;
-    int2 c = int2(uv * dsize);
-    float d = depthTex.read(uint2(c));
-    // nothing to do for sky, or past the distance where the composite has faded every effect out
-    bool skip = isSky(d);
-    if (!skip && length(unproject(u, uv, d)) > 0.95 * u.p4.w) {
-        // water writes no depth: the floor being out of range says nothing about the surface above it
-        float3 look = normalize(unproject(u, uv, d));
-        Hit top = {};
-        if (u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5 && look.y < 0)
-            top = trace(s, u.camOff.xyz, look, 0.95 * u.p4.w, false);
-        skip = !(top.hit && top.water);
-    }
-    if (skip) {
-        outLight.write(float4(0, 0, 0, 1), id);
-        outRefl.write(float4(0, 0, 0, 1), id);
-        outGeom.write(float4(0, 0, 0, -1), id);
-        outMat.write(float4(0, 0, 0, 1), id);
-        return;
-    }
     float2 px = 1 / dsize;
     float2 cuv = (float2(c) + 0.5) * px;
     float3 rel = unproject(u, cuv, d);
@@ -401,6 +390,39 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     // plants, leaves and entities: per-pixel normals there are noise, so light them evenly
     bool foliage = !surf.hit || surf.leaves;
     if (foliage) n = float3(0, 1, 0);
+    return {surf, p, n, v, dist, eps, rough, metal, albedo, foliage};
+}
+
+kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
+                        const device Quad* quads [[buffer(3)]],
+                        depth2d<float, access::read> depthTex [[texture(0)]],
+                        texture2d<float, access::read> smap [[texture(1)]],
+                        texture2d<float, access::write> outLight [[texture(2)]],  // gi rgb, ao
+                        texture2d<float, access::write> outRefl [[texture(3)]],   // refl rgb, sun visibility
+                        texture2d<float, access::write> outGeom [[texture(4)]],   // normal, distance
+                        texture2d<float, access::write> outMat [[texture(5)]],    // albedo, reflectivity
+                        texture2d<float, access::read> color [[texture(6)]],
+                        texture2d<float, access::sample> field [[texture(7)]],
+                        primitive_acceleration_structure entities [[buffer(4)]],
+                        uint2 id [[thread_position_in_grid]]) {
+    Scene s = {accel, quads};
+    float2 size = float2(outLight.get_width(), outLight.get_height());
+    float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
+    float2 uv = (float2(id) + 0.5) / size;
+    int2 c = int2(uv * dsize);
+    float d = depthTex.read(uint2(c));
+    if (skipPixel(u, s, uv, d)) {
+        outLight.write(float4(0, 0, 0, 1), id);
+        outRefl.write(float4(0, 0, 0, 1), id);
+        outGeom.write(float4(0, 0, 0, -1), id);
+        outMat.write(float4(0, 0, 0, 1), id);
+        return;
+    }
+    Surface at = surfaceAt(u, s, depthTex, c, d);
+    Hit surf = at.surf;
+    float3 p = at.p, n = at.n, v = at.v, albedo = at.albedo;
+    float dist = at.dist, eps = at.eps, rough = at.rough, metal = at.metal;
+    bool foliage = at.foliage;
     bool distant = dist > 256;  // far terrain: sun shadows only, bounce rays would not be seen
     float3 o = p + n * eps;
 
@@ -424,7 +446,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                 break;
             }
             float3 hp = ro + rd * h.t;
-            gi += min(tp * shade(u, s, hp, h), float3(3));  // a tiny bright source must not leave fireflies
+            gi += min(tp * shade(u, s, hp, h, 4.0), float3(3));  // a tiny bright source must not leave fireflies
             tp *= h.albedo;
             if (max3(tp.x, tp.y, tp.z) < 0.04) break;  // further bounces would add nothing visible
             ro = hp + h.n * 0.01;
@@ -476,54 +498,211 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         gi = 0;
     }
 
-    float3 refl = 0;
-    float mirror = 0;
     bool water = surf.hit && surf.water && u.p5.x > 0.5 && u.p5.w < 0.5;
-    float3 wn = n;
-    // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
-    if (water && n.y > 0.9) wn = waveNormal(field, u, p.xz - u.camOff.xz, dist, u.p7.x * saturate(1 - dist / 80));
-    if (u.p2.x > 0.5 && (water || (!surf.water && u.p2.z > 0.5 && rough < 0.6))) {
-        float3 rd = reflect(v, wn);
-        if (water) rd.y = n.y > 0.9 ? abs(rd.y) : rd.y;
-        float3 ro = o - u.camOff.xyz;
-        Hit h = trace(s, o, rd, 128, true);
-        float3 col;
-        if (h.hit) {
-            if (!onScreen(u, depthTex, color, float4(ro + rd * h.t, 1), col))
-                col = shade(u, s, o + rd * h.t, h) + h.albedo * (u.skyColor.rgb * 0.5 + 0.1);
-        } else if (!onScreen(u, depthTex, color, float4(rd, 0), col)) {
-            col = mix(u.skyColor.rgb * 1.25 + 0.08, u.skyColor.rgb, saturate(rd.y * 2));
-        }
-        float grazing = pow(1 - saturate(dot(wn, -v)), 4.0);
-        // water gets more than the physical 2%, or it barely reads as reflective from above
-        float3 f0 = water ? float3(0.12) : mix(float3(0.04), mix(albedo, float3(1), 0.25) * 0.6, metal);
-        float3 fr = (f0 + (1 - f0) * grazing) * (1 - rough) * (1 - rough);  // rough: fainter, not noisier
-        refl = col * fr;
-        mirror = dot(fr, float3(0.333));
-        if (!water && metal > 0.5) {  // metal: the composite tints this with the block's own texture, so it stays solid
-            refl = col;
-            mirror = 0;
-        }
-    }
-    if (u.p2.z > 0.5 && sun > 0 && u.sunColor.w > 0.5 && rough < 0.8 && !foliage) {
-        float3 hv = normalize(u.sunDir.xyz - v);
-        float power = 2 / max(rough * rough * rough * rough, 0.002);
-        float spec = pow(saturate(dot(wn, hv)), power) * (1 - rough) * sun;
-        refl += u.sunColor.rgb * spec * mix(float3(water ? 1.5 : 0.35), albedo, metal);
-    }
+    // roughness for the composite; 1 means no reflection
+    bool shiny = u.p2.x > 0.5 && (water || (!surf.water && u.p2.z > 0.5 && !foliage));
 
     if (surf.hit && surf.leaves && sun > 0 && u.sunColor.w > 0.5)  // sunlight shining through leaves
         gi += u.sunColor.rgb * sun * pow(saturate(dot(v, u.sunDir.xyz)), 3.0) * 0.6 * u.p7.w;  // tinted by the leaf texture
 
     outLight.write(float4(finite(gi), ao), id);
-    outRefl.write(float4(finite(refl), sun), id);
+    outRefl.write(float4(0, 0, 0, sun), id);
     // the normal's length tags the material: 2 water, 3 metal, 4 glowing
     float tag = water ? 2 : surf.hit && surf.emit > 0 ? 4 : surf.hit && metal > 0.5 && u.p2.x > 0.5 && u.p2.z > 0.5 ? 3 : 1;
     outGeom.write(float4(n * tag, dist), id);
-    outMat.write(float4(albedo, mirror), id);
+    outMat.write(float4(albedo, shiny ? rough : 1.0), id);
 }
 
+// the game's picture is gamma encoded; reflectance and filtering are only right on linear light
+static float3 toLinear(float3 c) { return pow(max(c, 0.0), float3(2.2)); }
+static float3 toDisplay(float3 c) { return pow(max(c, 0.0), float3(1 / 2.2)); }
+
 static float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// roughness above this has no visible mirror image: reflections fade out towards it
+static float reflFade(float rough) { return 1 - smoothstep(0.7, 0.85, rough); }
+
+// GGX visible-normal sampling (spherical caps): a random microfacet normal as seen from v
+static float3 ggxNormal(float3 n, float3 v, float alpha, float2 xi) {
+    float3 t = normalize(cross(n, abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0))), b = cross(n, t);
+    float3 ve = normalize(float3(alpha * dot(v, t), alpha * dot(v, b), max(dot(v, n), 1e-4)));
+    float phi = xi.x * 2 * M_PI_F, z = (1 - xi.y) * (1 + ve.z) - ve.z, r = sqrt(saturate(1 - z * z));
+    float3 h = float3(r * cos(phi), r * sin(phi), z) + ve;
+    return normalize(t * (alpha * h.x) + b * (alpha * h.y) + n * max(h.z, 0.0));
+}
+
+// How much of the surroundings a surface returns, Fresnel and roughness included (Karis' fit to the GGX integral).
+static float3 envBRDF(float3 f0, float rough, float nv) {
+    float4 r = rough * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
+    float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+// linear light arriving at o from direction rd
+static float3 reflected(constant Uniforms& u, Scene s, depth2d<float, access::read> depthTex,
+                        texture2d<float, access::read> color, float3 o, float3 rd) {
+    Hit h = trace(s, o, rd, 128, true);
+    float3 col;
+    float3 ro = o - u.camOff.xyz;
+    if (h.hit) {
+        if (onScreen(u, depthTex, color, float4(ro + rd * h.t, 1), col)) {
+            col = toLinear(col);
+        } else {
+            float3 hp = o + rd * h.t;
+            // sky light only where the hit point can see out, or caves reflect as if outdoors
+            bool open = u.sunColor.w > 0.5 && !trace(s, hp + h.n * 0.01, normalize(h.n + float3(0, 1.5, 0)), 24, true).hit;
+            col = toLinear(shade(u, s, hp, h, 0.0) + h.albedo * (open ? u.skyColor.rgb * 0.5 + 0.08 : float3(0.06)));
+        }
+        // the screen caps a light source at white: its reflection needs what it really emits
+        if (h.emit > 0) col = max(col, toLinear(h.albedo) * h.emit * 4 * u.p4.y);
+    } else {
+        if (!onScreen(u, depthTex, color, float4(rd, 0), col)) col = u.skyColor.rgb;
+        col = toLinear(col);
+    }
+    return col;
+}
+
+// glass is marked in the geometry buffer by a longer normal
+static float roughOf(float3 g) { float l = length(g); return l > 2.5 ? l - 3 : l - 1; }
+
+// One GGX ray per pixel, at twice the lighting resolution. Writes the light seen, without Fresnel.
+kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_structure accel [[buffer(1)]],
+                          const device Quad* quads [[buffer(3)]],
+                          depth2d<float, access::read> depthTex [[texture(0)]],
+                          texture2d<float, access::read> color [[texture(1)]],
+                          texture2d<float, access::sample> field [[texture(2)]],
+                          texture2d<float, access::write> outSpec [[texture(3)]],
+                          texture2d<float, access::write> outGeom [[texture(4)]],  // normal * (1 + roughness), distance
+                          uint2 id [[thread_position_in_grid]]) {
+    Scene s = {accel, quads};
+    float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
+    float2 uv = (float2(id) + 0.5) / float2(outSpec.get_width(), outSpec.get_height());
+    int2 c = int2(uv * dsize);
+    float d = depthTex.read(uint2(c));
+    outSpec.write(float4(0), id);
+    outGeom.write(float4(0, 0, 0, -1), id);
+    if (u.p2.x < 0.5) return;
+    // glass in front of what the depth buffer holds: a clean mirror over whatever shows through
+    if (u.p2.z > 0.5) {
+        float3 look = normalize(unproject(u, uv, 0.5));
+        float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
+        Hit pane = trace(s, u.camOff.xyz, look, far, true, true);
+        if (pane.hit && pane.glass) {
+            float3 gn = dot(pane.n, look) > 0 ? -pane.n : pane.n;
+            float3 gp = u.camOff.xyz + look * pane.t + gn * 0.01;
+            outSpec.write(float4(min(finite(reflected(u, s, depthTex, color, gp, reflect(look, gn))), float3(8)), 1), id);
+            outGeom.write(float4(gn * 3.02, pane.t), id);
+            return;
+        }
+    }
+    if (skipPixel(u, s, uv, d)) return;
+    Surface at = surfaceAt(u, s, depthTex, c, d);
+    bool water = at.surf.hit && at.surf.water;
+    bool waterOn = water && u.p5.x > 0.5 && u.p5.w < 0.5;
+    if (!waterOn && (water || u.p2.z < 0.5 || at.foliage || !at.surf.hit || reflFade(at.rough) <= 0)) return;
+
+    float3 n = at.n, v = at.v;
+    // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
+    if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 80));
+    uint seed = hash(id.x + hash(id.y + hash(uint(u.camOff.w))));
+    // the sampling tail is trimmed: its rare wild directions only show up as sparkles
+    float2 xi = float2(rnd(seed), rnd(seed) * 0.9);
+    float3 rd = reflect(v, ggxNormal(n, -v, max(at.rough * at.rough, 0.001), xi));
+    if (dot(rd, at.n) <= 0.001) rd = reflect(v, at.n);
+    if (water && at.n.y > 0.9) rd.y = abs(rd.y);
+
+    float3 o = at.p + at.n * at.eps;
+    float3 col = reflected(u, s, depthTex, color, o, rd);
+    outSpec.write(float4(min(finite(col), float3(8)), 1), id);
+    outGeom.write(float4(n * (1 + at.rough), at.dist), id);
+}
+
+// Reflection history: kept apart from diffuse light, trusted by roughness, and held near what rays see now.
+kernel void reflectTemporalKernel(constant Uniforms& u [[buffer(0)]],
+                                  texture2d<float, access::read> spec [[texture(0)]],
+                                  texture2d<float, access::read> geom [[texture(1)]],
+                                  texture2d<float, access::read> hSpec [[texture(2)]],  // rgb, frames
+                                  texture2d<float, access::read> hGeom [[texture(3)]],
+                                  texture2d<float, access::write> out [[texture(4)]],
+                                  uint2 id [[thread_position_in_grid]]) {
+    float4 here = spec.read(id), g = geom.read(id);
+    float3 result = here.rgb;
+    float count = 1;
+    int2 size = int2(spec.get_width(), spec.get_height());
+    if (g.w >= 0 && u.prevCamOff.w < 0.5 && u.p4.z > 0) {
+        float rough = roughOf(g.xyz);
+        float3 n = normalize(g.xyz);
+        // shortcut: reprojects the surface, not the mirrored image; the clamp below bounds the ghosting
+        float3 p = normalize(unproject(u, (float2(id) + 0.5) / float2(size), 0.5)) * g.w + u.camOff.xyz;
+        float3 prel = p - u.prevCamOff.xyz;
+        float4 clip = u.prevViewProj * float4(prel, 1);
+        float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+        if (clip.w > 0 && all(uv > 0) && all(uv < 1)) {
+            float2 at = uv * float2(size) - 0.5, f = fract(at);
+            float expected = length(prel), ws = 0;
+            float4 old = 0;
+            for (int i = 0; i < 4; i++) {
+                int2 c = int2(i & 1, i >> 1);
+                uint2 q = uint2(clamp(int2(floor(at)) + c, int2(0), size - 1));
+                float4 pg = hGeom.read(q);
+                if (pg.w < 0 || abs(length(pg.xyz) - length(g.xyz)) > 0.1 || dot(normalize(pg.xyz), n) < 0.85 ||
+                    abs(pg.w - expected) > 0.03 * expected + 0.1) continue;
+                float w = (c.x ? f.x : 1 - f.x) * (c.y ? f.y : 1 - f.y) + 1e-4;
+                old += hSpec.read(q) * w;
+                ws += w;
+            }
+            if (ws > 0.01) {
+                old /= ws;
+                float3 mean = 0, square = 0;
+                for (int y = -1; y <= 1; y++)
+                    for (int x = -1; x <= 1; x++) {
+                        float3 a = spec.read(uint2(clamp(int2(id) + int2(x, y), int2(0), size - 1))).rgb;
+                        mean += a;
+                        square += a * a;
+                    }
+                mean /= 9;
+                float3 extent = sqrt(max(square / 9 - mean * mean, 0.0)) * mix(1.0, 3.0, saturate(rough * 2)) + 0.02;
+                float3 held = clamp(old.rgb, mean - extent, mean + extent);
+                // mirrors need little history and ghost with it; rough surfaces need a lot
+                count = min(old.a + 1, mix(4.0, 32.0, saturate(rough * 2.5)));
+                result = mix(held, here.rgb, 1 / count);
+            }
+        }
+    }
+    out.write(float4(result, count), id);
+}
+
+// Spatial filter whose reach grows with roughness; mirrors pass through untouched.
+kernel void reflectBlurKernel(constant Uniforms& u [[buffer(0)]], constant int& stride [[buffer(2)]],
+                              texture2d<float, access::read> spec [[texture(0)]],
+                              texture2d<float, access::read> geom [[texture(1)]],
+                              texture2d<float, access::write> out [[texture(2)]],
+                              uint2 id [[thread_position_in_grid]]) {
+    float4 here = spec.read(id), g = geom.read(id);
+    float rough = roughOf(g.xyz);
+    if (g.w < 0 || rough < (stride == 1 ? 0.15 : 0.35)) {
+        out.write(here, id);
+        return;
+    }
+    int2 size = int2(spec.get_width(), spec.get_height());
+    float3 n = normalize(g.xyz), sum = here.rgb;
+    float ws = 1, reach = saturate(rough * 3);
+    float3 p = normalize(unproject(u, (float2(id) + 0.5) / float2(size), 0.5)) * g.w;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            uint2 q = uint2(clamp(int2(id) + int2(x, y) * stride, int2(0), size - 1));
+            float4 h = geom.read(q);
+            if (h.w < 0 || abs(length(h.xyz) - length(g.xyz)) > 0.1) continue;
+            float off = abs(dot(n, normalize(unproject(u, (float2(q) + 0.5) / float2(size), 0.5)) * h.w - p));
+            float w = pow(saturate(dot(n, normalize(h.xyz))), 64.0) * exp(-off / (0.004 * g.w + 0.03)) * reach
+                    * ((x == 0 || y == 0) ? 1.0 : 0.6);
+            sum += spec.read(q).rgb * w;
+            ws += w;
+        }
+    out.write(float4(sum / ws, here.a), id);
+}
 
 static float3 viewDir(constant Uniforms& u, float2 uv) { return normalize(unproject(u, uv, 0.5)); }
 
@@ -686,6 +865,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::write> out [[texture(6)]],
                             depth2d<float, access::read> depthTex [[texture(7)]],
                             texture2d<float, access::sample> field [[texture(8)]],
+                            texture2d<float, access::read> spec [[texture(9)]],
+                            texture2d<float, access::read> specGeom [[texture(10)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -699,6 +880,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float ws = 0;
     bool waterPx = false;
     float best = 0, tag = 1;
+    float4 nearGeom = float4(0, 1, 0, 0), nearMat = float4(0, 0, 0, 1);
     // water writes no depth: if a neighbouring sample is water, shade this pixel at the water plane instead
     uint2 waterAt = 0;
     constexpr int near_[16][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {-1, 0}, {-1, 1}, {2, 0}, {2, 1},
@@ -731,6 +913,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         if (w > best) {
             best = w;
             tag = length(gq.xyz);
+            nearGeom = gq;
+            nearMat = mat.read(q);
         }
     }
     l /= ws;
@@ -743,8 +927,30 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         g = geom.read(waterAt);
         m = mat.read(waterAt);
         tag = length(g.xyz);
+        nearGeom = g;
+        nearMat = m;
     }
     bool surface = dist >= 0 && g.w >= 0;
+    // reflections have their own, finer buffer: take the samples lying at this depth
+    float3 specLight = 0;
+    int2 ssize = int2(spec.get_width(), spec.get_height());
+    float2 sat = uv * float2(ssize) - 0.5, sf = fract(sat);
+    float sw = 0;
+    for (int i = 0; i < 4; i++) {
+        int2 o = int2(i & 1, i >> 1);
+        uint2 q = uint2(clamp(int2(floor(sat)) + o, int2(0), ssize - 1));
+        float4 sg = specGeom.read(q);
+        float depthAt = sg.w;
+        if (depthAt < 0 || length_squared(sg.xyz) > 6.25) continue;
+        float w = ((o.x ? sf.x : 1 - sf.x) * (o.y ? sf.y : 1 - sf.y) + 1e-3)
+                * (exp(-abs(depthAt - dist) / (0.02 * dist + 0.05)) + 1e-5);
+        specLight += spec.read(q).rgb * w;
+        sw += w;
+    }
+    if (sw > 0) specLight /= sw;
+    uint2 paneAt = uint2(clamp(uv * float2(ssize), float2(0), float2(ssize) - 1));
+    float4 pane = specGeom.read(paneAt);
+    bool glass = pane.w >= 0 && length_squared(pane.xyz) > 6.25;
     float3 c = src.rgb;
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
@@ -793,8 +999,9 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             uint2 below = uint2(clamp((uv + bend) * size, float2(0), size - 1));
             if (depthTex.read(below) <= d + 1e-5) c = scene.read(below).rgb;
             float2 ruv = uv + bend * float2(1, -1);
-            float4 moved = refl.sample(sm, ruv);
-            if (dist < 48 && length_squared(geom.sample(sm, ruv).xyz) > 2.5) r.rgb = moved.rgb;
+            uint2 moved = uint2(clamp(ruv * float2(ssize), float2(0), float2(ssize) - 1));
+            float4 mg = specGeom.read(moved);
+            if (dist < 48 && mg.w >= 0 && abs(mg.w - dist) < 0.1 * dist + 0.2) specLight = spec.read(moved).rgb;
         }
         float3 base = c;
         c *= l.a;
@@ -803,14 +1010,45 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             c *= 1 - u.p1.w * sunAmount * (1 - r.a);
         }
         c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
-        if (tag > 2.5 && tag < 3.5) {
-            float s = saturate(u.p2.y);
-            // the texture filters the reflection and adds no light of its own, so pale metals cannot clip to white
-            c *= mix(float3(0.9), min(r.rgb, 1.0) + 0.08, 0.85 * s);
-        } else {
-            float k = min(u.p2.y, 1.0);  // above 1 the sky is added at more than its own brightness and bleaches water
-            c = c * (1 - saturate(m.a * k)) + r.rgb * k;
+        if (waves) {
+            float light_ = saturate(dot(u.sunColor.rgb, float3(0.333))) * r.a;
+            float facing = (dot(wn, u.sunDir.xyz) - u.sunDir.y) * saturate(1 - dist / 320);  // faces toward the sun brighten, backs darken
+            c *= mix(float3(1), float3(0.7, 0.85, 0.95), saturate(-ray_.y * 4));  // richer where you look into it
+            c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 96), 0.75, 1.3);
+            c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 96));  // troughs
+            c += float3(0.02, 0.12, 0.13) * saturate(height * 3.5) * light_;
         }
+        bool isWater = waterPx || (tag > 1.5 && tag < 2.5);
+        bool isMetal = tag > 2.5 && tag < 3.5;
+        float rough = isWater ? 0.03 : nearMat.a;
+        float3 normal = waves ? wn : normalize(nearGeom.xyz);
+        float nv = saturate(dot(normal, -ray_));
+        // Metals reflect their own colour. Texture detail is the pixel against its neighbours, so shading cancels out.
+        float around = 0;
+        for (int i = 0; i < 4; i++) {
+            int2 step = int2(i < 2 ? (i * 2 - 1) * 5 : 0, i < 2 ? 0 : (i * 2 - 5) * 5);
+            around += luma(scene.read(uint2(clamp(int2(id) + step, int2(0), int2(out.get_width(), out.get_height()) - 1))).rgb);
+        }
+        float detail = clamp(luma(src.rgb) / max(around / 4, 0.02), 0.8, 1.2);
+        float3 f0 = isWater ? float3(0.02) : isMetal ? saturate(toLinear(nearMat.rgb) * detail) : float3(0.04);
+        float3 E = envBRDF(f0, rough, nv);
+        // the setting scales what is reflected, never past returning all the light, and keeps the hue
+        float strength = min(u.p2.y * reflFade(rough), 1 / max(max3(E.x, E.y, E.z), 1e-4));
+        E *= glass ? 0 : strength;
+        float3 lit = toLinear(c);
+        if (isMetal) lit = mix(lit, specLight * E, 0.92 * saturate(u.p2.y));
+        else lit = lit * (1 - E) + specLight * E;
+        // the sun's highlight: normalised GGX. Water has its own glitter below.
+        if (u.p2.z > 0.5 && u.sunColor.w > 0.5 && rough < 0.8 && !(isWater && waves)) {
+            float3 hv = normalize(u.sunDir.xyz - ray_);
+            float nl = saturate(dot(normal, u.sunDir.xyz)), nh = saturate(dot(normal, hv));
+            float a = max(rough * rough, 0.04), a2 = a * a, dd = nh * nh * (a2 - 1) + 1;
+            float vis = 0.25 / max((nl * (1 - a) + a) * (nv * (1 - a) + a), 1e-4);
+            float3 F = f0 + (1 - f0) * pow(1 - saturate(dot(hv, u.sunDir.xyz)), 5.0);
+            // sunColor already carries the 1/pi of the diffuse term, so D goes without it
+            lit += min(a2 / (dd * dd) * vis * F * nl * u.sunColor.rgb, float3(1.5)) * r.a * u.p2.y;
+        }
+        c = toDisplay(lit);
         // depth under a water pixel is the floor, since water writes none
         if ((waterPx || u.p5.w > 0.5) && d > 0 && !isSky(d) && u.sunColor.w > 0.5) {
             float3 floorAt = unproject(u, uv, d) + u.camOff.xyz;
@@ -819,11 +1057,6 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
         if (waves) {
             float light_ = saturate(dot(u.sunColor.rgb, float3(0.333))) * r.a;
-            float facing = (dot(wn, u.sunDir.xyz) - u.sunDir.y) * saturate(1 - dist / 320);  // faces toward the sun brighten, backs darken
-            c *= mix(float3(1), float3(0.7, 0.85, 0.95), saturate(-ray_.y * 4));  // richer where you look into it
-            c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 96), 0.75, 1.3);
-            c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 96));  // troughs
-            c += float3(0.02, 0.12, 0.13) * saturate(height * 3.5) * light_;
             c = mix(c, float3(0.92, 0.96, 1) * (0.35 + 0.65 * light_), foam);
             // glitter of the sun or moon, at full resolution: fine ripples break it into separate spots
             float peak = max(max(u.sunColor.r, u.sunColor.g), u.sunColor.b);
@@ -840,6 +1073,11 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
             }
         }
         c = mix(base, c, near);
+    }
+    if (glass) {
+        float nv = saturate(dot(normalize(pane.xyz), -normalize(unproject(u, uv, 0.5))));
+        float3 E = min(envBRDF(float3(0.04), 0.02, nv) * u.p2.y, 1.0);
+        c = toDisplay(toLinear(c) * (1 - E) + spec.read(paneAt).rgb * E);
     }
     if (u.p2.w > 0) c += bloom.sample(sm, uv).rgb * u.p2.w;
     // light shafts: walk towards the sun and count how much open sky lies on the way
@@ -860,7 +1098,8 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
     }
     c *= u.p3.y;
-    if (u.p3.w > 0.5) c = mix(c, (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.7);
+    // the picture is already display-ready: only roll off the highlights, leave midtones alone
+    if (u.p3.w > 0.5) c = select(c, 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)), c > 0.8);
     c = mix(float3(dot(c, float3(0.2126, 0.7152, 0.0722))), c, u.p3.z);
     c = (c - 0.5) * u.p5.y + 0.5;
     float2 q = uv - 0.5;
@@ -870,7 +1109,7 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     if (view == 1) c = surface ? float3(l.a) : float3(1);
     if (view == 2) c = l.rgb;
     if (view == 3) c = float3(r.a);
-    if (view == 4) c = r.rgb;
+    if (view == 4) c = toDisplay(specLight);
     if (view == 5) c = surface ? normalize(g.xyz) * 0.5 + 0.5 : float3(0);
     if (view == 6) c = surface ? m.rgb : float3(0);
     out.write(float4(saturate(c), src.a), id);

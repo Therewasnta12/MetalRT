@@ -187,12 +187,14 @@ final class SceneMesher {
                     pos.set(bx + x, by + y, bz + z);
                     String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
                     int light = state.getLightEmission();
-                    boolean cube = state.isSolidRender() || state.getBlock() instanceof LeavesBlock;
+                    // glass is meshed for reflections only: every other ray passes through it
+                    boolean glass = name.contains("glass");
+                    boolean cube = state.isSolidRender() || state.getBlock() instanceof LeavesBlock || (glass && !name.contains("pane"));
                     boolean open = !cube && state.getCollisionShape(level, pos).isEmpty();
                     boolean liquid = open && !fluid.isEmpty();
                     boolean water = liquid && light == 0;
-                    // shaped blocks (slabs, stairs, fences, doors...) use their outline; glass lets light through
-                    List<AABB> boxes = cube || liquid || name.contains("glass") ? List.of()
+                    // shaped blocks (slabs, stairs, fences, doors, panes...) use their outline
+                    List<AABB> boxes = cube || liquid ? List.of()
                             : !open ? state.getShape(level, pos).toAabbs()
                             : light > 0 ? List.of(new AABB(0.35, 0.35, 0.35, 0.65, 0.65, 0.65)) : List.of();
                     if (!cube && !liquid && boxes.isEmpty()) continue;
@@ -224,7 +226,7 @@ final class SceneMesher {
                             if ((quads + 1) * Mesh.STRIDE > out.length) out = Arrays.copyOf(out, out.length * 2);
                             face(out, quads * Mesh.STRIDE, dir, x + x0, y + y0, z + z0, x + x1, y + y1, z + z1);
                             out[quads * Mesh.STRIDE + 12] = color;
-                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (state.getBlock() instanceof LeavesBlock ? 16 : 0)) << 24);
+                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (state.getBlock() instanceof LeavesBlock ? 16 : 0) | (glass ? 32 : 0)) << 24);
                             quads++;
                         }
                 }

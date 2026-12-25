@@ -15,6 +15,13 @@ final class Materials {
             else if (name.contains("portal") || name.contains("amethyst")) rgb = 0xA050FF;
             else rgb = 0xFFB060;
         }
+        // worn iron fittings are far darker than their map colour
+        if (name.contains("anvil") || name.contains("chain") || name.contains("cauldron") || name.contains("hopper")) rgb = 0x8F8F8F;
+        // metals reflect by these values, not by their map colour (measured reflectance, gamma encoded)
+        if (name.equals("iron_block")) rgb = 0xC4C6C7;
+        else if (name.equals("gold_block")) rgb = 0xFFE49C;
+        else if (name.equals("netherite_block")) rgb = 0x888385;
+        else if (name.equals("copper_block") || name.equals("waxed_copper_block")) rgb = 0xF9D0C1;
         return 0xFF000000 | (rgb & 0x00FF00) | (rgb >> 16 & 0xFF) | (rgb & 0xFF) << 16;
     }
 
@@ -29,15 +36,14 @@ final class Materials {
                 || name.contains("lapis_block") || name.contains("redstone_block") || name.contains("amethyst_block")
                 || name.contains("quartz") || name.contains("obsidian") || name.contains("glazed") || name.contains("ice"))) {
             rough = 0.04f;  // the pack's polished surfaces mirror sharply
-            if (name.endsWith("_block") && !name.contains("quartz")) metal = 0.45f;
         }
         else if (!weathered && (name.contains("iron_block") || name.contains("gold_block") || name.contains("copper")
                 || name.contains("netherite_block"))) {
-            rough = 0.08f;
+            rough = name.contains("gold") ? 0.08f : name.contains("copper") ? 0.18f : name.contains("netherite") ? 0.3f : 0.13f;
             metal = 1;
         } else if (!weathered && (name.contains("anvil") || name.contains("chain") || name.contains("cauldron")
                 || name.contains("hopper") || name.startsWith("iron_") || name.equals("bell"))) {
-            rough = 0.3f;
+            rough = 0.45f;
             metal = 1;
         } else if (name.contains("glazed")) rough = 0.06f;
         else if (name.contains("ice") || name.contains("diamond_block") || name.contains("emerald_block")) rough = 0.12f;
@@ -46,6 +52,9 @@ final class Materials {
                 || name.contains("purpur")) rough = 0.3f;
         else if (name.contains("concrete") || name.contains("terracotta")) rough = 0.75f;
         else if (name.contains("planks") || name.startsWith("smooth_")) rough = 0.65f;
+        // unpolished stone keeps a broad, faint sheen
+        else if (!name.contains("redstone") && (name.contains("stone") || name.contains("deepslate") || name.contains("andesite")
+                || name.contains("diorite") || name.contains("granite"))) rough = 0.72f;
         return (int) (rough * 255) | (int) (metal * 255) << 8 | (light * 17) << 16;
     }
 }

@@ -78,7 +78,8 @@ final class Config {
         toggle("water", "Water reflections", true, "Needs Reflections.");
         toggle("pbr", "PBR materials", true, "Roughness and metalness guessed per block; vanilla has no PBR textures.");
         toggle("pbrPack", "PBR texture pack", false, "New textures and stronger materials for shiny and glowing blocks.");
-        slider("reflStrength", "Reflection strength", 0, 200, 100, "%", "");
+        slider("reflStrength", "Reflection strength", 0, 300, 100, "%", "100% is physically correct.");
+        choice("reflQuality", "Reflection quality", 1, "High traces reflections at twice the ray resolution.", "Low", "High");
 
         section = "Water and effects";
         slider("waveHeight", "Wave height", 0, 200, 100, "%", "Swells that collide and foam. 0 keeps water flat.");

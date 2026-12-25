@@ -342,7 +342,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             pushes[count * 4 + 3] = Math.max(e.getBbWidth(), 0.6f);
             count++;
         }
-        put(dt, 63.5f - mesher.originY, count, 0);
+        put(dt, 63.5f - mesher.originY, count, Config.get("reflQuality"));
         for (float f : pushes) uniforms.putFloat(f);
     }
 

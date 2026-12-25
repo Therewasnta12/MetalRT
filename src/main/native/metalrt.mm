@@ -54,6 +54,7 @@ static const int INFO = 192, DEBUG_VIEW = 48 + 9 * 4;  // p4.x
 static std::atomic<float> gInterpMs{0};  // index of info.x in the uniforms, set below
 static int gExtraIdx = 0, gStreak = 0;  // frames in a row with usable motion
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
+static id<MTLTexture> gSpec[4], gSpecGeom[2];  // reflections: history 0 and 1, raw 2, filtered 3
 static int gIdx = 0;
 
 static id<MTLTexture> makeTexture(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
@@ -228,11 +229,12 @@ static id<MTLAccelerationStructure> buildEntities(id<MTLCommandBuffer> cb) {
 }
 
 // Returns true when history is invalid.
-static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes) {
+static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, NSUInteger shadowRes, bool fineSpec) {
     NSUInteger w = color.width, h = color.height;
     NSUInteger rw = MAX(w / div, (NSUInteger)1), rh = MAX(h / div, (NSUInteger)1);
+    NSUInteger sdiv = fineSpec ? MAX(div / 2, (NSUInteger)1) : div;  // reflection resolution
     bool changed = !gColor || gColor.width != w || gColor.height != h || gColor.pixelFormat != color.pixelFormat ||
-                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh;
+                   gDepth.pixelFormat != depth.pixelFormat || gMat.width != rw || gMat.height != rh || gSpec[0].width != MAX(w / sdiv, (NSUInteger)1);
     if (changed) {
         gColor = makeTexture(color.pixelFormat, w, h);
         gDepth = makeTexture(depth.pixelFormat, w, h);
@@ -251,6 +253,8 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
             gWave[i] = makeTexture(MTLPixelFormatRGBA32Float, 512, 512);
         }
         gField = makeTexture(MTLPixelFormatRG16Float, 512, 512);
+        for (int i = 0; i < 4; i++) gSpec[i] = makeTexture(MTLPixelFormatRGBA16Float, MAX(w / sdiv, (NSUInteger)1), MAX(h / sdiv, (NSUInteger)1));
+        for (int i = 0; i < 2; i++) gSpecGeom[i] = makeTexture(MTLPixelFormatRGBA32Float, gSpec[0].width, gSpec[0].height);
         for (int i = 0; i < 2; i++) {
             gMotion[i] = makeTexture(MTLPixelFormatRGBA32Float, w, h);
             gTaa[i] = makeTexture(MTLPixelFormatRGBA16Float, w, h);
@@ -412,10 +416,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             env->ReleaseStringUTFChars(shader, src);
             if (error) return fail(error);
         }
-        bool fresh = resize(color, depth, div, shadowRes);
-
         float u[256] = {0};
         memcpy(u, env->GetDirectBufferAddress(uniforms), MIN((size_t)uniformBytes, sizeof(u)));
+        bool fresh = resize(color, depth, div, shadowRes, u[111] > 0.5f);  // p10.w: reflection quality
         if (fresh) u[55] = 1;  // prevCamOff.w: drop history
         if (fresh || gStreak == 0) u[INFO] = 1;
         int shadowMode = (int)u[73];  // p1.y
@@ -447,6 +450,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             gBloom[1], gMat, gAccel, gQuads, entities, before ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
         [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
+        [keep addObjectsFromArray:@[ gSpec[0], gSpec[1], gSpec[2], gSpec[3], gSpecGeom[0], gSpecGeom[1] ]];
         [keep addObjectsFromArray:@[ gMotion[0], gMotion[1], gWorld[0], gWorld[1], gTaa[0], gTaa[1], gInterp ]];
         [keep addObjectsFromArray:gUsed];
         f.keep = keep;
@@ -482,12 +486,20 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             l = ol;
             r = orf;
         }
+        run(enc, f, @"reflectKernel", gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur] ]);
+        run(enc, f, @"reflectTemporalKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[old], gSpecGeom[old], gSpec[cur] ]);
+        id<MTLTexture> spec = gSpec[cur];  // stays unfiltered as next frame's history
+        if (denoise > 0) {
+            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[cur], gSpecGeom[cur], gSpec[2] ], 1);
+            run(enc, f, @"reflectBlurKernel", gSpec[2], @[ gSpec[2], gSpecGeom[cur], gSpec[3] ], 2);
+            spec = gSpec[3];
+        }
         if (bloom) {
             run(enc, f, @"brightKernel", gBloom[0], @[ gColor, r, gBloom[0], gGeom[cur] ]);
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[0], gBloom[1] ], 0);
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
         }
-        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField ]);
+        run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField, spec, gSpecGeom[cur] ]);
         // TAA and interpolation both follow the same motion vectors
         bool moving = aa == 2 || motion;
         bool usable = moving && !fresh && u[INFO] < 0.5f;
