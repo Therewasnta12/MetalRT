@@ -137,6 +137,6 @@ final class FarScene {
                     quads++;
                 }
             }
-        return SceneMesher.Mesh.of(out, quads, version);
+        return SceneMesher.Mesh.of(out, quads, new float[0], version);
     }
 }
