@@ -17,6 +17,7 @@ import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.joml.Matrix4f;
@@ -45,6 +46,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private final Matrix4f cleanViewProj = new Matrix4f(), prevCleanViewProj = new Matrix4f();
     private float jitterX, jitterY;  // in clip space, applied to the level projection this frame
     private int jitterFrame;
+    private final Cinematic cine = new Cinematic();
     private long context, colorHandle;
     private boolean rendered, inserted;
     private int generated;
@@ -52,15 +54,19 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     @Override
     public void onInitializeClient() {
         instance = this;
-        Config.load();
-        ResourceLoader.registerBuiltinPack(Identifier.fromNamespaceAndPath("metalrt", "pbr"),
-                FabricLoader.getInstance().getModContainer("metalrt").orElseThrow(), Component.literal("MetalRT PBR blocks"),
-                PackActivationType.NORMAL);
+        Throwable missing = null;
         try {
             Native.load();
             shader = Native.shaderSource();
         } catch (Throwable t) {
-            LOG.error("MetalRT disabled: native library did not load (Apple Silicon only)", t);
+            missing = t;
+        }
+        Config.load();  // after the library: first-time defaults depend on the graphics chip
+        ResourceLoader.registerBuiltinPack(Identifier.fromNamespaceAndPath("metalrt", "pbr"),
+                FabricLoader.getInstance().getModContainer("metalrt").orElseThrow(), Component.literal("MetalRT PBR blocks"),
+                PackActivationType.NORMAL);
+        if (missing != null) {
+            LOG.error("MetalRT disabled: native library did not load (Apple Silicon only)", missing);
             return;
         }
         MetalRenderApi.setShaderHost(this);
@@ -131,9 +137,11 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     }
 
     /** TAA needs each frame sampled at a slightly different sub-pixel position. */
-    public static Matrix4f jitter(Matrix4f projection) {
+    public static Matrix4f jitter(CameraRenderState camera) {
+        Matrix4f projection = camera.projectionMatrix;
         var self = instance;
         if (self == null) return projection;
+        self.cine.begin(self.isActive(), self.mesher.hasScene, camera);
         self.jitterX = self.jitterY = 0;
         if (!self.isActive() || !self.mesher.hasScene || self.aaMode() != 2) return projection;
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
@@ -141,6 +149,17 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         self.jitterX = (halton(i, 2) - 0.5f) * 2 / target.width;
         self.jitterY = (halton(i, 3) - 0.5f) * 2 / target.height;
         return new Matrix4f().translation(self.jitterX, self.jitterY, 0).mul(projection);
+    }
+
+    /** The finished projection, with view bobbing and nausea, that the sky has to match. */
+    public static Matrix4f projection(Matrix4f m) {
+        if (instance != null) instance.cine.projection.set(m);
+        return m;
+    }
+
+    /** True while our sky replaces vanilla's: the old clouds are not drawn then. */
+    public static boolean ownsSky() {
+        return instance != null && instance.cine.sky && instance.isActive();
     }
 
     private static float halton(int i, int base) {
@@ -213,8 +232,36 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         frame = null;
     }
 
+    static boolean hasFailed() {
+        return instance == null || instance.failed;
+    }
+
+    /** True when our sky is in the picture, so vanilla's must not be drawn. */
+    public static boolean paintSky() {
+        var self = instance;
+        if (self == null || !ownsSky()) return false;
+        try {
+            self.cine.fill(true);
+            Object color = unwrap(Minecraft.getInstance().gameRenderer.mainRenderTarget().getColorTexture(), "MetalTexture");
+            Object encoder = fieldOfType(unwrap(RenderSystem.getDevice(), "MetalDeviceBackend"), "MetalCommandEncoderBackend");
+            call(encoder, "flushPendingClears", color);
+            call(encoder, "endEncoder");
+            call(encoder, "flush");
+            String error = Native.paintSky((long) call(encoder, "ctx"), (long) call(color, "handle"), self.cine.buffer,
+                    Config.get("cloudRes") == 0 ? 4 : 2, self.shader);
+            call(encoder, "invalidateBindings");
+            if (error == null) return self.cine.painted = true;
+            self.fail(error);
+        } catch (Throwable t) {
+            self.fail(t.toString());
+            LOG.error("MetalRT sky failed", t);
+        }
+        return false;
+    }
+
     private void fail(String why) {
         failed = true;
+        cine.sky = false;
         LOG.error("MetalRT disabled: {}", why);
         var player = Minecraft.getInstance().player;
         if (player != null) {
@@ -237,11 +284,13 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         call(encoder, "flush");
         long context = (long) call(encoder, "ctx");
 
+        cine.fill(false);
         fillUniforms(ctx, mc.level);
         entities.collect(ctx.partialTick(), mesher.originX, mesher.originY, mesher.originZ);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
-                uniforms.position(), 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
-                Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader);
+                uniforms.position(), cine.buffer, 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
+                Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("reflDenoise"),
+                Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader);
         this.context = context;
         colorHandle = (long) call(color, "handle");
         rendered = true;
@@ -280,8 +329,9 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         put(sun.r, sun.g, sun.b, sun.present ? 1 : 0);
         put(sun.skyR, sun.skyG, sun.skyB, Config.pct("sky"));
 
-        put(Config.get("lightBounces"), Config.get("rays"), Config.get("aoRadius"), Config.pct("ao"));
-        put(Config.pct("gi") * 0.7f, Config.get("shadows"), Config.pct("sunSize"), Config.pct("shadowStrength"));
+        boolean gi = Config.on("giOn"), soft = Config.on("softShadows");
+        put(gi ? Config.get("lightBounces") : 0, Config.get("rays"), Config.get("aoRadius"), Config.on("aoOn") ? Config.pct("ao") : 0);
+        put(gi ? Config.pct("gi") * 0.7f : 0, Config.get("shadows"), soft ? Config.pct("sunSize") : 0, Config.pct("shadowStrength"));
         put(Config.get("reflections"), Config.pct("reflStrength"), Config.get("pbr"),
                 Config.on("bloom") ? Config.pct("bloomStrength") : 0);
         put(Config.pct("bloomThreshold"), Config.pct("exposure"), Config.pct("saturation"), Config.get("tonemap"));
@@ -293,7 +343,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 (System.currentTimeMillis() % 3_600_000) / 1000f, Math.min(mesher.reach, 128));
         put(Config.pct("waves"), Config.pct("caustics"), Config.pct("godrays"), Config.pct("sss"));
         put(Config.pct("emissiveBloom"), Config.pct("waveHeight"),
-                new int[] {1, 4, 8}[Config.get("shadowQuality")], 0);
+                soft ? new int[] {1, 4, 8}[Config.get("shadowQuality")] : 1, 0);
         putWater(level, eyeX, eyeZ);
         // the same matrix without this frame's jitter, for motion vectors
         cleanViewProj.translation(-jitterX, -jitterY, 0).mul(viewProj);
@@ -301,7 +351,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                 + Math.abs(eyeZ - prevCamera[2]) > 8;  // teleports have no motion to follow
         put(cleanViewProj);
         put(prevCleanViewProj);
-        put(cut ? 1 : 0, 0, 0, 0);
+        put(cut ? 1 : 0, cine.wet, Config.get("glassRefl"), Config.pct("waterDepth"));
         prevCleanViewProj.set(cleanViewProj);
 
         prevViewProj.set(viewProj);
@@ -355,6 +405,12 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             r = (float) (Math.exp(-0.03 * air) * i);
             g = (float) (0.95 * Math.exp(-0.08 * air) * i);
             b = (float) (0.88 * Math.exp(-0.16 * air) * i);
+            if (cine.painted) {  // the same air the sky is made of, and the same adapted eye
+                double[] c = Cinematic.sunlight(up);
+                r = (float) (c[0] * i);
+                g = (float) (c[1] * i);
+                b = (float) (c[2] * i);
+            }
         }
         var sky = probe.getValue(EnvironmentAttributes.SKY_COLOR, partialTick);
         // a floor of night glow, or escaping rays see pure black

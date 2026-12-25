@@ -27,8 +27,69 @@ struct Uniforms {
     float4 imp[12];     // swimmers: offset from camera, strength, radius
     float4x4 cleanViewProj;      // this frame without the anti-aliasing jitter
     float4x4 prevCleanViewProj;
-    float4 info;                 // x 1 = drop anti-aliasing history
+    float4 info;                 // x 1 = drop anti-aliasing history, y wetness, z glass reflections, w water absorption
 };
+
+// Sky, weather and camera effects; mirrors MetalRT.fillCine
+struct Cine {
+    float4x4 invViewProj;   // camera at the origin
+    float4x4 prevViewProj;
+    float4 cam;      // x and z in blocks (wrapped every 8192), y altitude, w frame index
+    float4 moved;    // since the last frame, w 1 = drop history
+    float4 sun;      // direction, also below the horizon
+    float4 moon;     // direction, share of the face that is lit
+    float4 light;    // direction of whichever lights the world, w strength of cloud shadows
+    float4 sky;      // on, haze, sun glow, exposure
+    float4 cloud;    // on, cover, base altitude, thickness
+    float4 quality;  // cloud steps, cloud light steps, -, last frame's depth is usable
+    float4 wind;     // cloud drift x and z, rise, seconds
+    float4 weather;  // rain, thunder, lightning
+    float4 night;    // star brightness, cos and sin of the star angle, side of the moon that is lit
+    float4 fog;      // on, density per block, falloff height, steps
+    float4 haze;     // traced shafts, aerial density per block, distance where the world ends, eye in open air
+    float4 lens;     // depth of field, focus distance, motion blur, colour fringe
+    float4 film;     // grain, flare, highlights, sky lights the world
+    float4 grade;    // on, temperature, tint, shadows
+};
+
+constant float MOONLIGHT = 0.0012, CLOUD_SHADOW_SPAN = 2048;
+constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
+constexpr sampler panorama(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+
+// scene light to linear screen light; each channel saturates on its own, so sunsets keep their colour
+static float3 filmic(float3 c) { return 1 - exp(-c); }
+
+// The eye adapts: twilight is thousands of times fainter than noon but must not look black.
+static float exposure(constant Cine& k) {
+    constexpr float at[7] = {-0.30, -0.20, -0.12, -0.05, 0.02, 0.15, 0.50}, stops[7] = {8.9, 8.8, 8.3, 6.6, 4.9, 3.9, 3.4};
+    float s = stops[0];
+    for (int i = 0; i < 6; i++) s = mix(s, stops[i + 1], saturate((k.sun.y - at[i]) / (at[i + 1] - at[i])));
+    return exp2(s) * k.sky.w;
+}
+
+// sky maps: all directions, with more rows near the horizon where the colours are
+static float2 skyUv(float3 d) {
+    float e = asin(clamp(d.y, -1.0, 1.0)) / M_PI_2_F;
+    return float2(atan2(d.z, d.x) / (2 * M_PI_F) + 0.5, 0.5 + 0.5 * sign(e) * sqrt(abs(e)));
+}
+static float3 skyDirection(float2 uv) {
+    float v = uv.y * 2 - 1, e = sign(v) * v * v * M_PI_2_F, a = (uv.x - 0.5) * 2 * M_PI_F;
+    return float3(cos(e) * cos(a), sin(e), cos(e) * sin(a));
+}
+static float3 cineDirection(constant Cine& k, float2 uv) {
+    float4 p = k.invViewProj * float4(uv * 2 - 1, 0.5, 1);
+    return normalize(p.xyz / p.w);
+}
+
+// share of the sunlight that clouds let through to a point given from the camera
+static float cloudShade(constant Cine& k, texture2d<float, access::sample> shade, float3 rel) {
+    if (k.light.w <= 0) return 1;
+    float up = k.cloud.z - (rel.y + k.cam.y);
+    if (up <= 0) return 1;
+    float2 q = (rel.xz + k.light.xz / max(k.light.y, 0.15) * up) / CLOUD_SHADOW_SPAN;
+    float inside = 1 - smoothstep(0.4, 0.5, max(abs(q.x), abs(q.y)));
+    return mix(1.0, shade.sample(lutSampler, q + 0.5).r, k.light.w * inside);
+}
 
 struct Quad {
     uint albedo;  // rgba8
@@ -104,7 +165,10 @@ static float3 cosineDir(float3 n, float2 xi) {  // cosine-weighted: a uniform sp
     return normalize(n + 0.999 * float3(r * cos(a), r * sin(a), z));
 }
 
-static float3 sky(constant Uniforms& u, float3 d) {
+static float3 toDisplay(float3 c);
+
+static float3 sky(constant Uniforms& u, constant Cine& k, texture2d<float, access::sample> map, float3 d) {
+    if (k.film.w > 0.5) return toDisplay(map.sample(panorama, skyUv(d)).rgb) * u.skyColor.w;
     float up = saturate(d.y * 0.5 + 0.5);
     return u.skyColor.rgb * mix(0.35, 1.0, up) * u.skyColor.w;
 }
@@ -391,6 +455,12 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, depth2d<float, access::r
     // plants, leaves and entities: per-pixel normals there are noise, so light them evenly
     bool foliage = !surf.hit || surf.leaves;
     if (foliage) n = float3(0, 1, 0);
+    // rain: a film of water smooths what faces the open sky, standing in puddles here and there
+    if (u.info.y > 0 && surf.hit && !foliage && !surf.water && metal < 0.5 && n.y > 0.7 && dist < 64) {
+        float2 at = p.xz + u.p6.xy;
+        float puddle = smoothstep(0.42, 0.62, vnoise(at, int2(97, 103), 0) * 0.65 + vnoise(at, int2(331, 307), 0) * 0.35);
+        if (!trace(s, p + n * 0.02, float3(0, 1, 0), 48, true).hit) rough = mix(rough, mix(0.42, 0.06, puddle), u.info.y);
+    }
     return {surf, p, n, v, dist, eps, rough, metal, albedo, foliage};
 }
 
@@ -405,6 +475,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
                         texture2d<float, access::read> color [[texture(6)]],
                         texture2d<float, access::sample> field [[texture(7)]],
                         primitive_acceleration_structure entities [[buffer(4)]],
+                        constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(8)]],
                         uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
     float2 size = float2(outLight.get_width(), outLight.get_height());
@@ -435,7 +506,8 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     int samples = int(u.p0.y), bounces = int(u.p0.x);
     float3 gi = 0;
     float ao = 0;
-    for (int i = 0; i < (foliage || distant ? 0 : samples); i++) {
+    bool unlit = foliage || distant || (bounces == 0 && u.p0.w <= 0);  // nothing asked for: no rays
+    for (int i = 0; i < (unlit ? 0 : samples); i++) {
         float index = float(uint(u.camOff.w) % 4096 * uint(samples) + uint(i));
         float3 ro = o, rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909))), tp = 1;
         for (int k = 0; k < max(bounces, 1); k++) {
@@ -443,7 +515,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
             if (k == 0) ao += h.hit ? saturate(1 - h.t / u.p0.z) : 0;
             if (bounces == 0) break;
             if (!h.hit) {
-                gi += tp * sky(u, rd);
+                gi += tp * sky(u, cine, skyMap, rd);
                 break;
             }
             float3 hp = ro + rd * h.t;
@@ -456,7 +528,7 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     }
     gi /= samples;
     ao = 1 - ao / samples * u.p0.w;
-    if ((foliage || distant) && bounces > 0) gi = sky(u, n);  // what open ground gets, so plants don't look darker
+    if ((foliage || distant) && bounces > 0) gi = sky(u, cine, skyMap, n);  // what open ground gets, so plants don't look darker
 
     float sun = 1;
     int mode = int(u.p1.y);
@@ -543,7 +615,8 @@ static float3 envBRDF(float3 f0, float rough, float nv) {
 
 // linear light arriving at o from direction rd
 static float3 reflected(constant Uniforms& u, Scene s, depth2d<float, access::read> depthTex,
-                        texture2d<float, access::read> color, float3 o, float3 rd) {
+                        texture2d<float, access::read> color, constant Cine& k,
+                        texture2d<float, access::sample> skyMap, float3 o, float3 rd) {
     Hit h = trace(s, o, rd, 128, true);
     float3 col;
     float3 ro = o - u.camOff.xyz;
@@ -554,13 +627,14 @@ static float3 reflected(constant Uniforms& u, Scene s, depth2d<float, access::re
             float3 hp = o + rd * h.t;
             // sky light only where the hit point can see out, or caves reflect as if outdoors
             bool open = u.sunColor.w > 0.5 && !trace(s, hp + h.n * 0.01, normalize(h.n + float3(0, 1.5, 0)), 24, true).hit;
-            col = toLinear(shade(u, s, hp, h, 0.0) + h.albedo * (open ? u.skyColor.rgb * 0.5 + 0.08 : float3(0.06)));
+            float3 above = k.sky.x > 0.5 ? toDisplay(skyMap.sample(panorama, float2(0.5, 0.97)).rgb) : u.skyColor.rgb;
+            col = toLinear(shade(u, s, hp, h, 0.0) + h.albedo * (open ? above * 0.5 + 0.08 : float3(0.06)));
         }
         // the screen caps a light source at white: its reflection needs what it really emits
         if (h.emit > 0) col = max(col, toLinear(h.albedo) * h.emit * 4 * u.p4.y);
     } else {
-        if (!onScreen(u, depthTex, color, float4(rd, 0), col)) col = u.skyColor.rgb;
-        col = toLinear(col);
+        if (onScreen(u, depthTex, color, float4(rd, 0), col)) col = toLinear(col);
+        else col = k.sky.x > 0.5 ? skyMap.sample(panorama, skyUv(rd)).rgb : toLinear(u.skyColor.rgb);
     }
     return col;
 }
@@ -576,6 +650,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
                           texture2d<float, access::sample> field [[texture(2)]],
                           texture2d<float, access::write> outSpec [[texture(3)]],
                           texture2d<float, access::write> outGeom [[texture(4)]],  // normal * (1 + roughness), distance
+                          constant Cine& cine [[buffer(8)]], texture2d<float, access::sample> skyMap [[texture(5)]],
                           uint2 id [[thread_position_in_grid]]) {
     Scene s = {accel, quads};
     float2 dsize = float2(depthTex.get_width(), depthTex.get_height());
@@ -586,7 +661,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     outGeom.write(float4(0, 0, 0, -1), id);
     if (u.p2.x < 0.5) return;
     // glass in front of what the depth buffer holds: a clean mirror over whatever shows through
-    if (u.p2.z > 0.5) {
+    if (u.p2.z > 0.5 && u.info.z > 0.5) {
         float3 look = normalize(unproject(u, uv, 0.5));
         float far = isSky(d) ? 64.0 : min(length(unproject(u, uv, d)) + 0.02, 64.0);
         // Only sections holding glass (mask 2) can answer. Most rays miss them all and are done; one that finds
@@ -596,7 +671,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
         if (pane.hit && pane.glass) {
             float3 gn = dot(pane.n, look) > 0 ? -pane.n : pane.n;
             float3 gp = u.camOff.xyz + look * pane.t + gn * 0.01;
-            outSpec.write(float4(min(finite(reflected(u, s, depthTex, color, gp, reflect(look, gn))), float3(8)), 1), id);
+            outSpec.write(float4(min(finite(reflected(u, s, depthTex, color, cine, skyMap, gp, reflect(look, gn))), float3(8)), 1), id);
             outGeom.write(float4(gn * 3.02, pane.t), id);
             return;
         }
@@ -618,7 +693,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
     if (water && at.n.y > 0.9) rd.y = abs(rd.y);
 
     float3 o = at.p + at.n * at.eps;
-    float3 col = reflected(u, s, depthTex, color, o, rd);
+    float3 col = reflected(u, s, depthTex, color, cine, skyMap, o, rd);
     outSpec.write(float4(min(finite(col), float3(8)), 1), id);
     outGeom.write(float4(n * (1 + at.rough), at.dist), id);
 }
@@ -830,7 +905,7 @@ kernel void brightKernel(constant Uniforms& u [[buffer(0)]],
                          texture2d<float, access::sample> scene [[texture(0)]],
                          texture2d<float, access::sample> refl [[texture(1)]],
                          texture2d<float, access::write> out [[texture(2)]],
-                         texture2d<float, access::read> geom [[texture(3)]],
+                         texture2d<float, access::read> geom [[texture(3)]], constant Cine& k [[buffer(8)]],
                          uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -842,6 +917,7 @@ kernel void brightKernel(constant Uniforms& u [[buffer(0)]],
     float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
     float glow = saturate((lum - u.p3.x) / max(1 - u.p3.x, 0.05));
     float4 g = geom.read(uint2(uv * float2(geom.get_width(), geom.get_height())));
+    if (g.w < 0 && k.sky.x > 0.5) glow *= glow * 0.5;  // the sun brings its own glow, and a bright sky is no lamp
     if (g.w >= 0 && length_squared(g.xyz) > 12) glow = max(glow, lum * 1.5 * u.p8.x);  // light sources glow
     out.write(float4(c * glow, 1), id);
 }
@@ -872,6 +948,12 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
                             texture2d<float, access::sample> field [[texture(8)]],
                             texture2d<float, access::read> spec [[texture(9)]],
                             texture2d<float, access::read> specGeom [[texture(10)]],
+                            constant Cine& k [[buffer(8)]],
+                            texture2d<float, access::sample> fog [[texture(11)]],
+                            texture2d<float, access::sample> cloudShadow [[texture(12)]],
+                            texture2d<float, access::sample> clouds [[texture(13)]],
+                            texture2d<float, access::sample> cloudDist [[texture(14)]],
+                            texture2d<float, access::sample> skyView [[texture(15)]],
                             uint2 id [[thread_position_in_grid]]) {
     constexpr sampler sm(filter::linear, address::clamp_to_edge);
     float2 uv = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
@@ -957,6 +1039,15 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     float4 pane = specGeom.read(paneAt);
     bool glass = pane.w >= 0 && length_squared(pane.xyz) > 6.25;
     float3 c = src.rgb;
+    bool air = u.p5.w < 0.5 && k.haze.w > 0.5;
+    float cloudy = dist >= 0 && air ? cloudShade(k, cloudShadow, normalize(unproject(u, uv, 0.5)) * dist) : 1;
+    r.a *= cloudy;
+    // how the sky's light differs in hue from noon's, which is what the raster image was lit with
+    float3 hue = 1;
+    if (air && k.sky.x > 0.5 && k.film.w > 0.5) {
+        float3 l_ = skyView.sample(panorama, float2(0.5, 0.97)).rgb + skyView.sample(panorama, skyUv(normalize(float3(k.sun.x, 0.15, k.sun.z)))).rgb;
+        hue = clamp(l_ / max(luma(l_), 1e-5) / float3(0.72, 1.03, 1.45), 0.45, 2.2);
+    }
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
         float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
@@ -1010,6 +1101,14 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
         float3 base = c;
         c *= l.a;
+        if (waterPx) c = toDisplay(toLinear(c) * hue);
+        // water swallows red first: deep floors turn blue-green, shallows stay clear
+        if (waterPx && u.info.w > 0 && u.p5.w < 0.5 && !isSky(d)) {
+            float under = max(length(unproject(u, uv, d)) - dist, 0.0);
+            float3 left = exp(-float3(0.22, 0.055, 0.04) * under * u.info.w);
+            float3 glow = float3(0.004, 0.030, 0.040) * (0.25 + 2 * luma(u.sunColor.rgb) * r.a);
+            c = toDisplay(toLinear(c) * left + glow * (1 - left));
+        }
         if (u.p1.y > 0.5 && u.sunColor.w > 0.5) {
             // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
             float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
@@ -1088,14 +1187,59 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
         }
         c = mix(base, c, near);
     }
+    // past the traced distance the sun still has its colour and clouds still shade the land
+    float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
+    if (dist >= 0) c = mix(c, toDisplay(toLinear(c) * hue), 0.6 * far);  // closer by, bounce light does this
+    if (dist >= 0 && air && k.sky.x > 0.5 && u.sunColor.w > 0.5 && u.p1.y > 0.5) {
+        float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
+        c *= 1 - far * strength * (1 - cloudy * u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3));
+    }
     if (glass) {
         float nv = saturate(dot(normalize(pane.xyz), -normalize(unproject(u, uv, 0.5))));
         float3 E = min(envBRDF(float3(0.04), 0.02, nv) * u.p2.y, 1.0);
         c = toDisplay(toLinear(c) * (1 - E) + spec.read(paneAt).rgb * E);
     }
-    if (u.p2.w > 0) c += bloom.sample(sm, uv).rgb * u.p2.w;
+    if (air && (k.sky.x > 0.5 || k.fog.x > 0.5)) {
+        float3 look = normalize(unproject(u, uv, 0.5)), lin = toLinear(c);
+        // the sea writes no depth: fade it at the distance of its surface, not of the floor or of nothing at all
+        if (look.y < -1e-3 && k.cam.y > 63 && k.cam.y < k.cloud.z) {
+            float sea = (62.9 - k.cam.y) / look.y;
+            dist = dist < 0 ? sea : min(dist, sea);
+        }
+        if (k.sky.x > 0.5 && dist >= 0) {
+            // clouds lower than the peaks, or below someone flying
+            float cd = k.cloud.x > 0.5 ? cloudDist.sample(lutSampler, uv).r : 1e5;
+            if (cd < dist) {
+                float4 cloud = clouds.sample(lutSampler, uv);
+                float in = smoothstep(0.0, 24.0, dist - cd);
+                if (cloud.a >= 0) lin = mix(lin, lin * cloud.a + filmic(cloud.rgb), in);
+            }
+            // air between here and there takes on the sky's colour; the last blocks of the world vanish into it
+            float left = exp(-dist * k.haze.y) * (1 - smoothstep(0.72, 0.98, dist / k.haze.z));
+            float3 behind = filmic(skyView.sample(panorama, skyUv(look)).rgb);
+            lin = mix(behind, lin, left);
+        }
+        if (k.fog.x > 0.5) {  // quarter size: take the texels lying at this depth
+            float2 fsize = float2(fog.get_width(), fog.get_height()), fat = uv * fsize - 0.5, ff = fract(fat);
+            float4 sum = 0;
+            float fw = 0, mine = dist < 0 ? 192 : min(dist, 192.0);
+            for (int i = 0; i < 4; i++) {
+                int2 o = int2(i & 1, i >> 1);
+                float2 q = (clamp(floor(fat) + float2(o), 0, fsize - 1) + 0.5) / fsize;
+                float qd = depthTex.read(uint2(q * float2(out.get_width(), out.get_height())));
+                float there = isSky(qd) ? 192 : min(length(unproject(u, q, qd)), 192.0);
+                float w = ((o.x ? ff.x : 1 - ff.x) * (o.y ? ff.y : 1 - ff.y) + 1e-3) * (exp(-abs(there - mine) / (0.1 * mine + 0.5)) + 1e-4);
+                sum += fog.sample(lutSampler, q) * w;
+                fw += w;
+            }
+            sum /= fw;
+            lin = lin * sum.a + sum.rgb;
+        }
+        c = toDisplay(lin);
+    }
+    if (u.p2.w > 0) c += bloom.sample(sm, uv).rgb * u.p2.w * (k.sky.x > 0.5 ? saturate(1 - c) : float3(1));
     // light shafts: walk towards the sun and count how much open sky lies on the way
-    if (u.p7.z > 0 && u.sunColor.w > 0.5 && u.p5.w < 0.5) {
+    if (u.p7.z > 0 && u.sunColor.w > 0.5 && u.p5.w < 0.5 && !(k.fog.x > 0.5 && k.haze.x > 0.5)) {  // unless they are traced
         float4 clip = u.viewProj * float4(u.sunDir.xyz, 0);
         if (clip.w > 0) {
             float2 sun = clip.xy / clip.w * 0.5 + 0.5;
@@ -1113,7 +1257,10 @@ kernel void compositeKernel(constant Uniforms& u [[buffer(0)]],
     }
     c *= u.p3.y;
     // the picture is already display-ready: only roll off the highlights, leave midtones alone
-    if (u.p3.w > 0.5) c = select(c, 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)), c > 0.8);
+    if (u.p3.w > 1.5) {  // ACES, Narkowicz's fit, scaled so mid grey stays where it was
+        float3 x = toLinear(c) * 0.62;
+        c = toDisplay(saturate(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)));
+    } else if (u.p3.w > 0.5) c = select(c, 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)), c > 0.8);
     c = mix(float3(dot(c, float3(0.2126, 0.7152, 0.0722))), c, u.p3.z);
     c = (c - 0.5) * u.p5.y + 0.5;
     float2 q = uv - 0.5;

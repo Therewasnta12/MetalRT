@@ -23,6 +23,15 @@ final class Config {
 
     static final List<Setting> SETTINGS = new ArrayList<>();
     private static final Map<String, Integer> VALUES = new LinkedHashMap<>();
+    /** Changes made while a preset is chosen. They sit on top of it and are dropped when another one is picked. */
+    private static final Map<String, Integer> EDITS = new LinkedHashMap<>();
+    /** Index 0 is Custom: the player's own values. */
+    private static final List<Map<String, Integer>> PRESETS = new ArrayList<>();
+    /** What automatic quality may lower, and how far at its strongest. It never touches anything else. */
+    private static final Map<String, Integer> FLOORS = Map.of("cloudQuality", 0, "fogQuality", 0, "rays", 1,
+            "lightBounces", 1, "shadowQuality", 0);
+    /** 0 leaves everything as chosen, 1 is the cheapest automatic quality goes. */
+    static float relief;
     private static String section;
 
     private static void toggle(String key, String label, boolean def, String help) {
@@ -45,6 +54,10 @@ final class Config {
     static {
         section = "General";
         toggle("enabled", "Ray tracing", true, "Master switch.");
+        choice("preset", "Preset", 0, "Your own settings are kept: choose Custom to get them back.",
+                "Custom", "Performance", "Balanced", "High", "Cinematic");
+        toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
+        slider("targetFps", "Frame rate to hold", 30, 120, 60, " fps", "Used by Automatic quality.");
         choice("renderScale", "Ray resolution", 2, "Quarter is about 3x faster than Half; reflections are softer.", "Full", "Half", "Quarter");
         slider("distance", "Ray tracing distance", 2, 100, 3, " chunks", "Limited by your render distance. High values cost a lot of memory and speed.");
         choice("farRt", "Far terrain ray tracing", 0, "Ray trace MetalRender's far terrain too. Costs memory and speed.",
@@ -55,7 +68,36 @@ final class Config {
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
                 "Interpolated frame");
 
+        section = "Sky";
+        toggle("atmosphere", "Realistic sky", true, "Physically based air: sunsets, twilight, haze. Off shows Minecraft's sky.");
+        slider("haze", "Haze in the air", 0, 300, 100, "%", "Dust and moisture. More makes sunsets softer and warmer.");
+        slider("skyBright", "Sky brightness", 50, 200, 100, "%", "");
+        toggle("sunGlow", "Sun and moon glow", true, "");
+        toggle("stars", "Moon and stars", true, "");
+        toggle("skyLight", "Sky lights the world", true, "Bounce light takes its colour from the sky. Needs Realistic sky.");
+        toggle("aerial", "Atmospheric distance", true, "Far land fades into the colour of the air.");
+        slider("aerialStrength", "Distance haze", 0, 300, 100, "%", "");
+
+        section = "Clouds";
+        toggle("clouds", "Volumetric clouds", true, "Needs Realistic sky. Off removes them from the sky altogether.");
+        choice("cloudQuality", "Cloud quality", 1, "Steps through each cloud.", "Low", "Medium", "High", "Ultra");
+        choice("cloudRes", "Cloud resolution", 0, "Half is sharper and costs about four times as much.", "Quarter", "Half");
+        slider("cloudCover", "Cloud cover", 5, 100, 45, "%", "Rain always brings more.");
+        slider("cloudHeight", "Cloud height", 128, 500, 210, " blocks", "");
+        slider("cloudDepth", "Cloud thickness", 40, 300, 150, " blocks", "");
+        slider("cloudSpeed", "Cloud speed", 0, 500, 100, "%", "");
+        toggle("cloudShadows", "Cloud shadows", true, "Clouds shade land, water and fog.");
+        slider("cloudShadowStrength", "Cloud shadow strength", 0, 100, 80, "%", "");
+
+        section = "Fog";
+        toggle("fog", "Volumetric fog", true, "Mist that lies low and catches the light.");
+        choice("fogQuality", "Fog quality", 1, "Steps, and sun rays, per fog pixel.", "Low", "Medium", "High", "Ultra");
+        slider("fogDensity", "Fog density", 0, 400, 100, "%", "Thicker at dawn and in rain.");
+        slider("fogHeight", "Fog height", 4, 128, 28, " blocks", "How far it reaches above sea level.");
+        toggle("fogShafts", "Ray traced god rays", true, "Sunlight through leaves and doorways. Replaces the simple light shafts.");
+
         section = "Global illumination";
+        toggle("giOn", "Global illumination", true, "Light that bounces between blocks.");
         slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion.");
         slider("rays", "Rays per pixel", 1, 10, 1, "", "Less noise, slower.");
         slider("gi", "Bounce light strength", 0, 300, 100, "%", "");
@@ -63,6 +105,7 @@ final class Config {
         slider("emissive", "Glowing block strength", 0, 300, 100, "%", "Torches, lava, glowstone and so on.");
 
         section = "Ambient occlusion";
+        toggle("aoOn", "Ambient occlusion", true, "Darker corners and contact shading.");
         slider("ao", "AO strength", 0, 100, 70, "%", "");
         slider("aoRadius", "AO radius", 1, 12, 3, " blocks", "");
 
@@ -72,6 +115,7 @@ final class Config {
         toggle("dynamicSun", "Time-of-day shadows", true, "Off keeps the sun or moon overhead.");
         choice("shadowQuality", "Shadow quality", 1, "Rays across the sun's disc for soft edges (ray traced mode).",
                 "Low", "Medium", "High");
+        toggle("softShadows", "Soft shadows", true, "Edges blur with distance, as from the real sun. Off is sharp and faster.");
         slider("sunSize", "Shadow softness", 0, 1000, 100, "%", "100% is the real sun's apparent size. 0 is razor sharp.");
         slider("sunLight", "Sunlight intensity", 0, 300, 100, "%", "");
         slider("moonLight", "Moonlight intensity", 0, 300, 100, "%", "");
@@ -81,6 +125,9 @@ final class Config {
         section = "Reflections and PBR";
         toggle("reflections", "Reflections", true, "");
         toggle("water", "Water reflections", true, "Needs Reflections.");
+        toggle("glassRefl", "Glass reflections", true, "Needs PBR materials.");
+        toggle("reflDenoise", "Reflection denoising", true, "Off shows raw reflection rays.");
+        toggle("wet", "Wet ground in rain", true, "Puddles and sheen under the open sky.");
         toggle("pbr", "PBR materials", true, "Roughness and metalness guessed per block; vanilla has no PBR textures.");
         toggle("pbrPack", "PBR texture pack", false, "New textures and stronger materials for shiny and glowing blocks.");
         slider("reflStrength", "Reflection strength", 0, 300, 100, "%", "100% is physically correct.");
@@ -89,8 +136,9 @@ final class Config {
         section = "Water and effects";
         slider("waveHeight", "Wave height", 0, 200, 100, "%", "Swells that collide and foam. 0 keeps water flat.");
         slider("waves", "Wave ripples", 0, 200, 100, "%", "Surface detail in reflections and light.");
+        slider("waterDepth", "Water depth colour", 0, 300, 100, "%", "Deep water turns blue-green. 0 is clear.");
         slider("caustics", "Water caustics", 0, 200, 100, "%", "Moving light webs under water.");
-        slider("godrays", "Light shafts", 0, 200, 60, "%", "Sun rays around skylines; visible when facing the sun.");
+        slider("godrays", "Light shafts", 0, 200, 60, "%", "Sun rays around skylines, when ray traced god rays are off.");
         slider("sss", "Leaf translucency", 0, 200, 100, "%", "Sunlight shining through leaves.");
 
         section = "Bloom";
@@ -105,11 +153,25 @@ final class Config {
                 "FXAA", "TAA");
         toggle("frameGen", "Frame interpolation", false,
                 "Shows an in-between frame before each real one. Needs VSync; adds a little delay.");
-        toggle("tonemap", "Filmic tonemap", false, "");
+        choice("tonemap", "Tone mapping", 0, "Soft only rolls off highlights. ACES adds film contrast.", "Off", "Soft", "ACES");
         slider("exposure", "Exposure", 25, 200, 100, "%", "");
         slider("saturation", "Saturation", 0, 200, 100, "%", "");
         slider("contrast", "Contrast", 50, 150, 100, "%", "");
         slider("vignette", "Vignette", 0, 100, 0, "%", "");
+        toggle("grading", "Color grading", false, "Switches the four settings below.");
+        slider("temperature", "Temperature", -100, 100, 0, "%", "Negative is cooler.");
+        slider("tint", "Tint", -100, 100, 0, "%", "Negative is greener, positive more magenta.");
+        slider("shadowsLift", "Shadows", -100, 100, 0, "%", "");
+        slider("highlights", "Highlights", -100, 100, 0, "%", "");
+
+        section = "Camera";
+        toggle("dof", "Depth of field", false, "Blurs what you are not looking at.");
+        slider("dofStrength", "Depth of field strength", 10, 200, 60, "%", "");
+        toggle("motionBlur", "Motion blur", false, "");
+        slider("motionStrength", "Motion blur strength", 10, 200, 50, "%", "");
+        toggle("flare", "Lens flare", false, "");
+        slider("grain", "Film grain", 0, 100, 0, "%", "");
+        slider("fringe", "Chromatic aberration", 0, 100, 0, "%", "");
 
         section = "Denoiser";
         toggle("denoiser", "Ray tracing denoiser", true, "Off shows the raw rays.");
@@ -127,8 +189,39 @@ final class Config {
         choice("acSpatial", "Spatial audio", 0, "Sets Minecraft's Directional Audio option.", "Minecraft", "HRTF", "Stereo");
     }
 
+    static {
+        PRESETS.add(Map.of());
+        String off = "dof=0 motionBlur=0 grain=0 fringe=0 grading=0 ";
+        PRESETS.add(preset("renderScale=2 rays=1 lightBounces=1 shadowQuality=0 reflQuality=0 denoise=2 atmosphere=1 skyLight=1 aerial=1 "
+                + "clouds=1 cloudQuality=0 cloudRes=0 cloudShadows=0 fog=0 fogShafts=0 wet=1 vignette=0 tonemap=1 flare=0 " + off));
+        PRESETS.add(preset("renderScale=2 rays=1 lightBounces=1 shadowQuality=1 reflQuality=1 denoise=3 atmosphere=1 skyLight=1 aerial=1 "
+                + "clouds=1 cloudQuality=1 cloudRes=0 cloudShadows=1 fog=1 fogQuality=0 fogShafts=1 wet=1 vignette=0 tonemap=1 flare=0 " + off));
+        PRESETS.add(preset("distance=5 renderScale=2 rays=2 lightBounces=2 shadowQuality=1 reflQuality=1 denoise=4 atmosphere=1 skyLight=1 aerial=1 "
+                + "clouds=1 cloudQuality=2 cloudRes=0 cloudShadows=1 fog=1 fogQuality=1 fogShafts=1 wet=1 vignette=10 tonemap=1 flare=0 " + off));
+        PRESETS.add(preset("distance=8 renderScale=1 rays=2 lightBounces=3 shadowQuality=2 reflQuality=1 denoise=4 atmosphere=1 skyLight=1 aerial=1 "
+                + "clouds=1 cloudQuality=3 cloudRes=1 cloudShadows=1 fog=1 fogQuality=2 fogShafts=1 wet=1 vignette=20 tonemap=2 flare=1 "
+                + "dof=0 motionBlur=0 grain=8 fringe=8 grading=1 temperature=6 shadowsLift=6"));
+    }
+
+    private static Map<String, Integer> preset(String text) {
+        Map<String, Integer> map = new LinkedHashMap<>();
+        for (String s : text.trim().split(" ")) map.put(s.split("=")[0], Integer.parseInt(s.split("=")[1]));
+        if (!VALUES.keySet().containsAll(map.keySet())) throw new IllegalStateException("unknown setting in preset: " + text);
+        return map;
+    }
+
+    /** The value on the settings screen: an edit, else the preset's, else the player's own. */
+    static int chosen(String key) {
+        int own = VALUES.get(key);
+        if (key.equals("preset") || VALUES.get("preset") == 0) return own;
+        return EDITS.getOrDefault(key, PRESETS.get(VALUES.get("preset")).getOrDefault(key, own));
+    }
+
+    /** The value to render with: the chosen one, or less while automatic quality is easing the load. */
     static int get(String key) {
-        return VALUES.get(key);
+        int v = chosen(key);
+        Integer floor = relief > 0 ? FLOORS.get(key) : null;
+        return floor == null || v <= floor ? v : Math.round(v + (floor - v) * relief);
     }
 
     static float pct(String key) {
@@ -140,7 +233,23 @@ final class Config {
     }
 
     static void set(String key, int value) {
-        VALUES.put(key, value);
+        if (key.equals("preset")) {
+            if (value != VALUES.put(key, value)) EDITS.clear();
+        } else if (VALUES.get("preset") != 0 && PRESETS.get(VALUES.get("preset")).containsKey(key)) {
+            EDITS.put(key, value);
+        } else VALUES.put(key, value);
+    }
+
+    /** Frame rate governor: slow to react, slower to give quality back, so it does not swing. */
+    static void govern(float frameMillis, float gpuMillis, float seconds) {
+        if (!on("autoQuality")) {
+            relief = 0;
+            return;
+        }
+        float budget = 1000f / get("targetFps");
+        if (frameMillis > budget * 1.08f) relief = Math.min(1, relief + seconds * 0.2f);
+        // with VSync a frame never gets shorter than the budget, so room to spare shows only in the GPU time
+        else if (frameMillis < budget * 1.03f && gpuMillis < budget * 0.6f) relief = Math.max(0, relief - seconds * 0.05f);
     }
 
     private static Path file() {
@@ -148,11 +257,24 @@ final class Config {
     }
 
     static void load() {
-        if (!Files.exists(file())) return;
+        int preset = 2;
+        try {
+            preset = Native.deviceTier() + 1;
+        } catch (UnsatisfiedLinkError e) {  // not Apple Silicon: nothing will be drawn anyway
+        }
+        if (!Files.exists(file())) {
+            VALUES.put("preset", preset);
+            return;
+        }
+        // an older file knows nothing of the newer settings: those start at what suits this machine
+        Map<String, Integer> suited = PRESETS.get(preset);
+        for (String key : List.of("clouds", "cloudQuality", "cloudShadows", "fog", "fogQuality", "fogShafts")) VALUES.put(key, suited.get(key));
         try {
             JsonObject json = new Gson().fromJson(Files.readString(file()), JsonObject.class);
             for (Setting s : SETTINGS) {
-                if (json.has(s.key())) set(s.key(), Math.clamp(json.get(s.key()).getAsInt(), s.min(), s.max()));
+                if (json.has(s.key())) VALUES.put(s.key(), Math.clamp(json.get(s.key()).getAsInt(), s.min(), s.max()));
+                if (json.has("edits") && json.getAsJsonObject("edits").has(s.key()))
+                    EDITS.put(s.key(), Math.clamp(json.getAsJsonObject("edits").get(s.key()).getAsInt(), s.min(), s.max()));
             }
         } catch (IOException | RuntimeException e) {
             MetalRT.LOG.warn("Bad config, using defaults", e);
@@ -161,7 +283,9 @@ final class Config {
 
     static void save() {
         try {
-            Files.writeString(file(), new Gson().toJson(VALUES));
+            JsonObject json = new Gson().toJsonTree(VALUES).getAsJsonObject();
+            json.add("edits", new Gson().toJsonTree(EDITS));
+            Files.writeString(file(), json.toString());
         } catch (IOException e) {
             MetalRT.LOG.warn("Could not save config", e);
         }

@@ -25,8 +25,14 @@ final class Native {
     static native String profile();
 
     static native String render(long mrContext, long colorTexture, long depthTexture, ByteBuffer uniforms, int uniformBytes,
-            int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean bloom,
+            ByteBuffer cine, int resolutionDivisor, int shadowMapSize, int denoisePasses, boolean denoiseReflections, boolean bloom,
             int antiAlias, boolean motion, String shaderSource);
+
+    /** Draws the sky into the world's picture before anything else is drawn. Null on success, else a message. */
+    static native String paintSky(long mrContext, long colorTexture, ByteBuffer cine, int cloudDivisor, String shaderSource);
+
+    /** How strong the graphics chip is: 0 basic, 1 medium, 2 strong. */
+    static native int deviceTier();
 
     static void load() throws IOException {
         Path lib = Files.createTempFile("libmetalrt", ".dylib");
@@ -38,8 +44,9 @@ final class Native {
     }
 
     static String shaderSource() throws IOException {
-        try (InputStream in = resource("/rt.metal")) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        // one program: the second file uses the first one's types and helpers
+        try (InputStream rt = resource("/rt.metal"); InputStream cinematic = resource("/cinematic.metal")) {
+            return new String(rt.readAllBytes(), StandardCharsets.UTF_8) + new String(cinematic.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 
