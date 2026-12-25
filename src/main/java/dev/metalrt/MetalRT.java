@@ -167,12 +167,16 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             if (!emergency()) released = false;
             if (!isActive()) {
                 mesher.tick(null, null);
+                Fluids.clear();
                 historyValid = false;
                 if (emergency() && !released) released = Native.release();
             } else if (mc.player != null) {
                 long start = System.nanoTime();
                 mesher.tick(mc.level, mc.player.blockPosition());
                 Native.timed("cpu.mesher.tick", start);
+                start = System.nanoTime();
+                Fluids.tick(mc.level, mc.player, mesher.lamps);
+                Native.timed("cpu.fluids.tick", start);
                 if (Config.get("farRt") == 0 && mc.gui.screen() == null && FarScene.available()) askFarTerrain(mc);
             }
         });
@@ -324,6 +328,14 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         return instance.cine.weather;
     }
 
+    public static boolean replacesSplash() {
+        return Fluids.replacesSplash();
+    }
+
+    public static void fizz(net.minecraft.core.BlockPos pos) {
+        Fluids.fizz(pos);
+    }
+
     static boolean hasFailed() {
         return instance == null || instance.failed;
     }
@@ -385,6 +397,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         start = System.nanoTime();
         entities.collect(ctx.partialTick(), mesher.originX, mesher.originY, mesher.originZ);
         Native.timed("cpu.entities", start);
+        Fluids.send(mesher.originX, mesher.originY, mesher.originZ);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
                 uniforms.position(), cine.buffer, 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
                 Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("reflDenoise"),

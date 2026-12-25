@@ -8,7 +8,7 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContex
 /** Per-pass GPU timings on seeded terrain. Run with METALRT_PROFILE=1 ./gradlew runClientGameTest --no-daemon. */
 public class BenchGameTest implements FabricClientGameTest {
     /** The settings the timings are taken at; each row changes one of them and puts it back. */
-    private static final String BASE = "renderScale=2 distance=10 farRt=2 rays=3 lightBounces=3 gi=100 ao=70 shadows=2 shadowQuality=0 "
+    private static final String BASE = "emAuto=0 renderScale=2 distance=10 farRt=2 rays=3 lightBounces=3 gi=100 ao=70 shadows=2 shadowQuality=0 "
             + "reflections=1 water=1 pbr=1 reflQuality=1 reflStrength=164 bloom=1 antiAlias=1 aaMode=0 frameGen=0 tonemap=1 "
             + "denoiser=1 temporal=97 denoise=5";
 
@@ -28,6 +28,10 @@ public class BenchGameTest implements FabricClientGameTest {
             String only = System.getenv("METALRT_BENCH");  // "hall" or "terrain" runs just that scene
             if ("hall".equals(only)) {
                 hall(context, server);
+                return;
+            }
+            if ("fluids".equals(only) || "fluid-look".equals(only)) {
+                fluids(context, server);
                 return;
             }
             if ("smoke".equals(only)) {
@@ -78,6 +82,96 @@ public class BenchGameTest implements FabricClientGameTest {
         System.out.println("SMOKE " + profile + "END");
         // "name median p95 samples": the highest count is what matters
         if (profile.lines().noneMatch(l -> l.startsWith("count.blasBuilt") && Double.parseDouble(l.trim().split("\\s+")[2]) > 0)) throw new AssertionError("the new wall never reached the scene");
+    }
+
+    /** Things falling into a water and a lava pool: one impact each, bigger for heavier and faster, and none left over. */
+    private static void fluids(ClientGameTestContext context, TestServerContext server) {
+        context.waitTicks(80);
+        for (String c : new String[] { "fill -14 176 -4 14 180 14 smooth_stone", "fill -11 177 0 -1 180 10 water",
+                "fill 1 177 0 11 180 10 lava", "fill -14 181 14 14 186 14 stone_bricks", "tp @a 0 185 -7 0 38" }) server.runCommand(c);
+        context.waitTicks(260);
+        if (context.computeOnClient(mc -> mc.level.getFluidState(new net.minecraft.core.BlockPos(-5, 180, 5)).isEmpty()))
+            throw new AssertionError("the pools were not built");
+        boolean look = "fluid-look".equals(System.getenv("METALRT_BENCH"));  // a few pictures, about a minute
+        String item = "summon item %s {PickupDelay:32767,Motion:[%s],Item:{id:\"%s\"}}", block = "summon falling_block %s {BlockState:{Name:\"%s\"},Time:1,DropItem:0b,Motion:[%s]}";
+        for (int x : new int[] { -6, 6 }) {
+            String pool = x < 0 ? "water" : "lava";
+            server.runCommand("tp @a " + x + " 184 -3 0 32");
+            if (look) {
+                drop(context, server, pool + "-stone-fast", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
+                drop(context, server, pool + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
+                for (int view : new int[] { 5, 6 }) {
+                    Config.set("debug", view);
+                    context.waitTicks(3);
+                    context.takeScreenshot("fluid-" + pool + "-view" + view);
+                }
+                Config.set("debug", 0);
+                continue;
+            }
+            double feather = drop(context, server, pool + "-feather", String.format(item, x + " 183 5", "0d,0d,0d", "feather"));
+            double stone = drop(context, server, pool + "-stone", String.format(item, x + " 183 5", "0d,0d,0d", "stone"));
+            double fast = drop(context, server, pool + "-stone-fast", String.format(item, x + " 186 5", "0d,-1d,0d", "stone"));
+            drop(context, server, pool + "-angled", String.format(item, (x - 3) + " 182.5 5", "0.9d,-0.3d,0d", "iron_block"));
+            double anvil = drop(context, server, pool + "-anvil", String.format(block, x + " 195 5", "anvil", "0d,-0.5d,0d"));
+            if (!(feather < stone && stone < fast && fast < anvil))
+                throw new AssertionError(pool + " impacts do not scale: " + feather + " " + stone + " " + fast + " " + anvil);
+            server.runCommand("kill @e[type=item]");
+        }
+        if (look) return;
+        // water meets lava
+        server.runCommand("tp @a 0 185 -5 0 35");
+        server.runCommand("fill 0 180 3 0 180 6 water");
+        context.waitTicks(25);
+        context.takeScreenshot("fluid-steam");
+        context.waitTicks(250);
+        int left = context.computeOnClient(mc -> Fluids.EVENTS_ALIVE.size());
+        if (left != 0) throw new AssertionError(left + " impacts never ended");
+        // same view, same run: off, idle, busy
+        Config.set("fluids", 0);
+        measure(context, "fluids off");
+        Config.set("fluids", 1);
+        measure(context, "fluids idle");
+        for (int q : new int[] { 0, 2, 3 }) {
+            Config.set("fluidQuality", q);
+            context.waitTicks(20);
+            context.runOnClient(mc -> Native.profile());
+            for (int i = 0; i < 24; i++) {
+                server.runCommand(String.format(item, (i % 2 == 0 ? -8 + i % 5 : 3 + i % 5) + " 187 " + (2 + i % 7), "0d,-1d,0d", i % 3 == 0 ? "iron_block" : "stone"));
+                context.waitTicks(5);
+                if (i == 14) context.takeScreenshot("fluid-busy-q" + q);
+            }
+            report(context, "fluids busy quality " + q);
+            server.runCommand("kill @e[type=item]");
+        }
+        Config.set("fluidQuality", 2);
+        Config.set("emergency", 1);
+        context.waitTicks(5);
+        if (!context.computeOnClient(mc -> Fluids.EVENTS_ALIVE.isEmpty() && !Fluids.replacesSplash()))
+            throw new AssertionError("fluids still run in Emergency Mode");
+        Config.set("emergency", 0);
+        context.runOnClient(mc -> mc.setScreenAndShow(new SettingsScreen(null)));
+        context.waitTicks(5);
+        context.takeScreenshot("fluid-settings");
+        context.runOnClient(mc -> mc.setScreenAndShow(null));
+        if (MetalRT.hasFailed()) throw new AssertionError("ray tracing was disabled");
+    }
+
+    /** Drops one thing, takes pictures of what it does and returns the cavity radius. */
+    private static double drop(ClientGameTestContext context, TestServerContext server, String name, String summon) {
+        int before = context.computeOnClient(mc -> Fluids.total);
+        server.runCommand(summon);
+        for (int i = 0; i < 80 && context.computeOnClient(mc -> Fluids.total) == before; i++) context.waitTicks(1);
+        if (context.computeOnClient(mc -> Fluids.total) != before + 1) throw new AssertionError(name + " made no impact");
+        Impact hit = context.computeOnClient(mc -> Fluids.EVENTS_ALIVE.get(Fluids.EVENTS_ALIVE.size() - 1).impact());
+        System.out.println("IMPACT " + name + " " + hit);
+        for (int t : new int[] { 3, 6, 16 }) {
+            context.waitTicks(t == 3 ? 3 : t == 6 ? 3 : 10);
+            context.takeScreenshot("fluid-" + name + "-t" + t);
+        }
+        context.waitTicks(60);
+        int after = context.computeOnClient(mc -> Fluids.total);
+        if (after != before + 1) throw new AssertionError(name + " made " + (after - before) + " impacts instead of one");
+        return hit.radius();
     }
 
     private static void buildHall(ClientGameTestContext context, TestServerContext server) {
