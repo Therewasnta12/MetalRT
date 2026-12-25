@@ -470,7 +470,7 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
     float c = dot(dir, u.sunDir.xyz);
     float phase = 0.10 + 0.55 * pow(saturate(c * 0.5 + 0.5), 6.0) + 1.1 * pow(saturate(c), 40.0);
     float3 sun = u.sunColor.w > 0.5 ? u.sunColor.rgb * phase : float3(0), light = 0;
-    float left = 1, before = 0;
+    float left = 1, before = 0, vis = 1;
     for (int i = 0; i < steps; i++) {
         float x = (i + jitter) / steps, edge = (i + 1.0) / steps, t = end * x * x, next = end * edge * edge, dt = next - before;
         before = next;
@@ -478,14 +478,14 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
         float height = max(p.y + k.cam.y - 62, 0.0);
         float sigma = k.fog.y * exp(-height / k.fog.z);
         sigma *= 0.4 + 1.2 * vnoise(p.xz + u.camOff.xz + u.p6.xy, int2(19, 23), -k.wind.xy * float2(19, 23) / 1024);  // banks that drift with the wind
-        float vis = 1;
-        if (luma(sun) > 0.002) {
-            if (k.haze.x > 0.5 && t < u.p4.w) vis = trace(s, p + u.camOff.xyz, u.sunDir.xyz, 96, SOLID).hit ? 0 : 1;
+        float step = exp(-sigma * dt), gain = left * (1 - step);
+        // where the mist is too thin for its light to be seen, the step before says enough about the shade
+        if (luma(sun) > 0.002 && gain * luma(sun) > 0.0002) {
+            vis = k.haze.x < 0.5 || t >= u.p4.w || clearPath(s, p + u.camOff.xyz, u.sunDir.xyz, 96) ? 1 : 0;
             if (vis > 0) vis *= cloudShade(k, shade, p);
         }
-        float step = exp(-sigma * dt);
         // shafts read as light against dark: shaded air keeps only part of the sky's light
-        light += left * (1 - step) * (sun * vis * (1.6 - 1.2 * k.weather.x) + around * mix(0.45 + 0.3 * k.weather.x, 0.8, vis));
+        light += gain * (sun * vis * (1.6 - 1.2 * k.weather.x) + around * mix(0.45 + 0.3 * k.weather.x, 0.8, vis));
         left *= step;
     }
     float4 now = float4(light, left);
