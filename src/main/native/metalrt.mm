@@ -47,6 +47,12 @@ static std::vector<float> gEntityVerts;  // posed entity quads, replaced every f
 
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
 static id<MTLTexture> gWave[2], gField, gCount[2];  // water simulation, denoiser history length
+static id<MTLTexture> gMotion[2], gWorld[2], gTaa[2], gFinal, gInterp;  // anti-aliasing and frame interpolation
+static std::vector<float> gEntityPrev;
+static Frame gExtra[6];
+static const int INFO = 192, DEBUG_VIEW = 48 + 9 * 4;  // p4.x
+static std::atomic<float> gInterpMs{0};  // index of info.x in the uniforms, set below
+static int gExtraIdx = 0, gStreak = 0;  // frames in a row with usable motion
 static id<MTLTexture> gColor, gDepth, gOut, gShadow, gBloom[2], gLight[3], gRefl[3], gGeom[2], gMat;
 static int gIdx = 0;
 
@@ -74,8 +80,8 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     gEvent = [device newSharedEvent];
     if (!gQueue || !gEvent) return @"could not create a command queue";
     MTL4ArgumentTableDescriptor *table = [MTL4ArgumentTableDescriptor new];
-    table.maxBufferBindCount = 5;
-    table.maxTextureBindCount = 10;
+    table.maxBufferBindCount = 6;
+    table.maxTextureBindCount = 12;
     gTable = [device newArgumentTableWithDescriptor:table error:&err];
     if (!gTable) return err.localizedDescription;
     for (Frame &f : gFrames) {
@@ -87,6 +93,12 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
         for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
     }
     gFrameDone = [device newSharedEvent];
+    for (Frame &f : gExtra) {
+        f.allocator = [device newCommandAllocator];
+        f.cb = [device newCommandBuffer];
+        f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+        if (!f.allocator || !f.cb || !f.resident) return @"could not create Metal 4 objects";
+    }
     gDevice = device;
     return nil;
 }
@@ -235,10 +247,18 @@ static bool resize(id<MTLTexture> color, id<MTLTexture> depth, NSUInteger div, N
         }
         gMat = makeTexture(MTLPixelFormatRGBA8Unorm, rw, rh);
         for (int i = 0; i < 2; i++) {
-            gCount[i] = makeTexture(MTLPixelFormatR16Float, rw, rh);
+            gCount[i] = makeTexture(MTLPixelFormatRGBA16Float, rw, rh);
             gWave[i] = makeTexture(MTLPixelFormatRGBA32Float, 512, 512);
         }
         gField = makeTexture(MTLPixelFormatRG16Float, 512, 512);
+        for (int i = 0; i < 2; i++) {
+            gMotion[i] = makeTexture(MTLPixelFormatRGBA32Float, w, h);
+            gTaa[i] = makeTexture(MTLPixelFormatRGBA16Float, w, h);
+            gWorld[i] = makeTexture(color.pixelFormat, w, h);
+        }
+        gFinal = makeTexture(color.pixelFormat, w, h);
+        gInterp = makeTexture(color.pixelFormat, w, h);
+        gStreak = 0;
     }
     if (!gShadow || gShadow.width != shadowRes) gShadow = makeTexture(MTLPixelFormatR32Float, shadowRes, shadowRes);
     return changed;
@@ -281,17 +301,96 @@ extern "C" JNIEXPORT void JNICALL JNI(setScene)(JNIEnv *env, jclass, jobject ver
     gPending = true;
 }
 
-extern "C" JNIEXPORT void JNICALL JNI(setEntities)(JNIEnv *env, jclass, jobject verts, jint quadCount) {
-    float *v = (float *)env->GetDirectBufferAddress(verts);
+extern "C" JNIEXPORT void JNICALL JNI(setEntities)(JNIEnv *env, jclass, jobject verts, jobject before, jint quadCount) {
+    float *v = (float *)env->GetDirectBufferAddress(verts), *p = (float *)env->GetDirectBufferAddress(before);
     gEntityVerts.assign(v, v + (size_t)quadCount * 12);
+    gEntityPrev.assign(p, p + (size_t)quadCount * 12);
 }
 
+// The queue MetalRender draws on, or nil when its layout is not the one we know.
+static id<MTL4CommandQueue> frameQueueOf(jlong mrContext, id<MTLDevice> device) {
+    void **slots = (void **)mrContext;
+    if (!slots || slots[0] != (__bridge void *)device) return nil;
+    id queue = (__bridge id)slots[1];
+    return [NSStringFromClass([queue class]) isEqualToString:@"MRQueue"] ? [queue valueForKey:@"q4"] : nil;
+}
+
+// A small command buffer of our own, between MetalRender's work on the same queue.
+static bool submitExtra(id<MTL4CommandQueue> queue, NSArray<id<MTLTexture>> *textures,
+                        void (^encode)(id<MTL4ComputeCommandEncoder>, Frame &),
+                        std::atomic<float> *timing = nullptr) {
+    Frame &f = gExtra[gExtraIdx = (gExtraIdx + 1) % 6];
+    if (f.done && ![gFrameDone waitUntilSignaledValue:f.done timeoutMS:4000]) return false;
+    [f.allocator reset];
+    f.keep = textures;
+    [f.resident removeAllAllocations];
+    for (id<MTLAllocation> a in textures) [f.resident addAllocation:a];
+    [f.resident addAllocation:gFrames[gFrame].constants];
+    [f.resident commit];
+    [f.cb beginCommandBufferWithAllocator:f.allocator];
+    [f.cb useResidencySet:f.resident];
+    id<MTL4ComputeCommandEncoder> enc = [f.cb computeCommandEncoder];
+    [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit
+               visibilityOptions:MTL4VisibilityOptionDevice];
+    encode(enc, f);
+    [enc barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll
+          visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc endEncoding];
+    [f.cb endCommandBuffer];
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> done) {
+        if (timing) *timing = (float)((done.GPUEndTime - done.GPUStartTime) * 1000);
+    }];
+    id<MTL4CommandBuffer> cb = f.cb;
+    [queue commit:&cb count:1 options:options];
+    f.done = ++gFrameValue;
+    [queue signalEvent:gFrameDone value:f.done];
+    return true;
+}
+
+// Replaces the finished picture with the in-between frame; the finished one is kept for restore().
+extern "C" JNIEXPORT jboolean JNICALL JNI(interpolate)(JNIEnv *, jclass, jlong mrContext, jlong colorHandle) {
+    @autoreleasepool {
+        id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
+        if (!color || !gFinal || gStreak < 2 || color.width != gFinal.width || color.height != gFinal.height ||
+            color.pixelFormat != gFinal.pixelFormat) return false;
+        id<MTL4CommandQueue> queue = frameQueueOf(mrContext, color.device);
+        if (!queue) return false;
+        int cur = gIdx, old = gIdx ^ 1;
+        NSArray *textures = @[ color, gFinal, gInterp, gWorld[cur], gWorld[old], gMotion[cur], gMotion[old] ];
+        return submitExtra(queue, textures, ^(id<MTL4ComputeCommandEncoder> enc, Frame &f) {
+            copy(enc, @[ color ], @[ gFinal ]);
+            for (NSUInteger i = 0; i < 6; i++) {
+                id<MTLTexture> t = @[ gFinal, gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ][i];
+                [gTable setTexture:t.gpuResourceID atIndex:i];
+            }
+            [enc setComputePipelineState:gPipes[@"interpKernel"]];
+            [enc setArgumentTable:gTable];
+            [enc dispatchThreads:MTLSizeMake(color.width, color.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            barrier(enc);
+            copy(enc, @[ gInterp ], @[ color ]);
+        }, &gInterpMs);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL JNI(restore)(JNIEnv *, jclass, jlong mrContext, jlong colorHandle) {
+    @autoreleasepool {
+        id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
+        id<MTL4CommandQueue> queue = color ? frameQueueOf(mrContext, color.device) : nil;
+        if (!queue) return;
+        submitExtra(queue, @[ color, gFinal ], ^(id<MTL4ComputeCommandEncoder> enc, Frame &f) {
+            copy(enc, @[ gFinal ], @[ color ]);
+        });
+    }
+}
+
+extern "C" JNIEXPORT jfloat JNICALL JNI(interpMillis)(JNIEnv *, jclass) { return gInterpMs; }
 extern "C" JNIEXPORT jfloat JNICALL JNI(gpuMillis)(JNIEnv *, jclass) { return gGpuMs; }
 
 // Returns null on success, else a message.
 extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrContext, jlong colorHandle, jlong depthHandle,
                                                  jobject uniforms, jint uniformBytes, jint div, jint shadowRes,
-                                                 jint denoise, jboolean bloom, jboolean aa, jstring shader) {
+                                                 jint denoise, jboolean bloom, jint aa, jboolean motion, jstring shader) {
     @autoreleasepool {
         auto fail = [&](NSString *m) { return env->NewStringUTF(m.UTF8String); };
         id<MTLTexture> color = (__bridge id<MTLTexture>)(void *)colorHandle;
@@ -318,6 +417,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         float u[256] = {0};
         memcpy(u, env->GetDirectBufferAddress(uniforms), MIN((size_t)uniformBytes, sizeof(u)));
         if (fresh) u[55] = 1;  // prevCamOff.w: drop history
+        if (fresh || gStreak == 0) u[INFO] = 1;
         int shadowMode = (int)u[73];  // p1.y
 
         // Structures can only be built with the classic API on M1/M2; the Metal 4 queue waits for that work.
@@ -328,6 +428,9 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             return nullptr;
         }
         id<MTLAccelerationStructure> entities = buildEntities(build);
+        if (gEntityPrev.empty()) gEntityPrev.assign(12, 0.0f);
+        id<MTLBuffer> before = [gDevice newBufferWithBytes:gEntityPrev.data() length:gEntityPrev.size() * 4
+                                                   options:MTLResourceStorageModeShared];
         uint64_t built = ++gEventValue;
         [build encodeSignalEvent:gEvent value:built];
         [build commit];
@@ -341,9 +444,10 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         gIdx ^= 1;
         int cur = gIdx, old = gIdx ^ 1;
         NSMutableArray *keep = [NSMutableArray arrayWithArray:@[ color, depth, gColor, gDepth, gOut, gShadow, gBloom[0],
-            gBloom[1], gMat, gAccel, gQuads, entities ]];
+            gBloom[1], gMat, gAccel, gQuads, entities, before ]];
         for (int i = 0; i < 3; i++) [keep addObjectsFromArray:@[ gLight[i], gRefl[i] ]];
         [keep addObjectsFromArray:@[ gGeom[0], gGeom[1], gWave[0], gWave[1], gField, gCount[0], gCount[1] ]];
+        [keep addObjectsFromArray:@[ gMotion[0], gMotion[1], gWorld[0], gWorld[1], gTaa[0], gTaa[1], gInterp ]];
         [keep addObjectsFromArray:gUsed];
         f.keep = keep;
         [f.resident removeAllAllocations];
@@ -361,6 +465,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         [gTable setResource:gAccel.gpuResourceID atBufferIndex:1];
         [gTable setAddress:gQuads.gpuAddress atIndex:3];
         [gTable setResource:entities.gpuResourceID atBufferIndex:4];
+        [gTable setAddress:before.gpuAddress atIndex:5];
 
         copy(enc, @[ color, depth ], @[ gColor, gDepth ]);
         run(enc, f, @"waveKernel", gWave[0], @[ gWave[old], gWave[cur], gField ]);
@@ -373,7 +478,7 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
         id<MTLTexture> l = gLight[cur], r = gRefl[cur];
         for (int i = 0; i < denoise; i++) {
             id<MTLTexture> ol = (i & 1) ? gLight[old] : gLight[2], orf = (i & 1) ? gRefl[old] : gRefl[2];
-            run(enc, f, @"denoiseKernel", gMat, @[ l, r, gGeom[cur], ol, orf ], 1 << i);
+            run(enc, f, @"denoiseKernel", gMat, @[ l, r, gGeom[cur], ol, orf, gCount[cur] ], 1 << i);
             l = ol;
             r = orf;
         }
@@ -383,12 +488,21 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             run(enc, f, @"blurKernel", gBloom[0], @[ gBloom[1], gBloom[0] ], 1);
         }
         run(enc, f, @"compositeKernel", gOut, @[ gColor, l, r, gGeom[cur], gMat, gBloom[0], gOut, gDepth, gField ]);
-        if (aa) {  // gColor has been consumed, so it takes the smoothed picture
-            run(enc, f, @"fxaaKernel", gOut, @[ gOut, gColor ]);
-            copy(enc, @[ gColor ], @[ color ]);
+        // TAA and interpolation both follow the same motion vectors
+        bool moving = aa == 2 || motion;
+        bool usable = moving && !fresh && u[INFO] < 0.5f;
+        bool debugInterp = (int)u[DEBUG_VIEW] == 7;
+        if (moving) run(enc, f, @"motionKernel", gMotion[cur], @[ gDepth, gGeom[cur], gMotion[cur] ]);
+        if (aa == 2) run(enc, f, @"taaKernel", gOut, @[ gOut, gTaa[old], gMotion[cur], gMotion[old], gTaa[cur], gWorld[cur] ]);
+        else if (aa == 1) run(enc, f, @"fxaaKernel", gOut, @[ gOut, gWorld[cur] ]);
+        else copy(enc, @[ gOut ], @[ gWorld[cur] ]);
+        if (motion && debugInterp && usable) {  // debug view: show the in-between frame instead
+            run(enc, f, @"interpKernel", gOut, @[ gWorld[cur], gWorld[cur], gWorld[old], gMotion[cur], gMotion[old], gInterp ]);
+            copy(enc, @[ gInterp ], @[ color ]);
         } else {
-            copy(enc, @[ gOut ], @[ color ]);
+            copy(enc, @[ gWorld[cur] ], @[ color ]);
         }
+        gStreak = usable ? gStreak + 1 : moving ? 1 : 0;
         // later MetalRender work (hand, GUI, present) waits for us
         [enc barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll
               visibilityOptions:MTL4VisibilityOptionDevice];
