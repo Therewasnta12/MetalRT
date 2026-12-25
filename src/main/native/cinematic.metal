@@ -467,7 +467,7 @@ kernel void fogKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration_
         float sigma = k.fog.y * exp(-height / k.fog.z);
         float vis = 1;
         if (luma(sun) > 0.002) {
-            if (k.haze.x > 0.5 && t < u.p4.w) vis = trace(s, p + u.camOff.xyz, u.sunDir.xyz, 96, true).hit ? 0 : 1;
+            if (k.haze.x > 0.5 && t < u.p4.w) vis = trace(s, p + u.camOff.xyz, u.sunDir.xyz, 96, SOLID).hit ? 0 : 1;
             if (vis > 0) vis *= cloudShade(k, shade, p);
         }
         float step = exp(-sigma * dt);

@@ -2,6 +2,6 @@
   "required": true,
   "package": "dev.metalrt.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["BlobShadowMixin", "CloudMixin", "FlashAccessor", "GameRendererMixin", "PresentMixin", "SkyMixin"],
+  "client": ["BlobShadowMixin", "CloudMixin", "FlashAccessor", "GameRendererMixin", "LevelExtractorMixin", "PresentMixin", "SkyMixin"],
   "injectors": { "defaultRequire": 1 }
 }

@@ -24,6 +24,8 @@ final class Cinematic {
     final Matrix4f projection = new Matrix4f();
     /** Our sky will be drawn this frame, and has been. */
     boolean sky, painted;
+    /** The finished picture carries camera effects, so reflections must not reuse it. */
+    boolean filmed;
     float wet;
 
     private final Matrix4f viewProj = new Matrix4f(), prevViewProj = new Matrix4f();
@@ -134,6 +136,9 @@ final class Cinematic {
                 Config.pct("fringe") * 0.02f);
         put(Config.pct("grain"), overworld ? Config.get("flare") : 0, Config.pct("highlights"), painting && Config.on("skyLight") ? 1 : 0);
         put(Config.get("grading"), Config.pct("temperature"), Config.pct("tint"), Config.pct("shadowsLift"));
+
+        filmed = Config.on("dof") || Config.on("motionBlur") || Config.on("grading") || Config.on("flare")
+                || Config.on("grain") || Config.on("fringe");
 
         prevViewProj.set(viewProj);
         prevEye[0] = x;
