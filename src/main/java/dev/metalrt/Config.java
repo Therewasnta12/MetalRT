@@ -54,6 +54,13 @@ final class Config {
         choice("debug", "Debug view", 0, "Show one layer of the effect.",
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
                 "Interpolated frame", "Colored lights");
+        toggle("emergency", "Emergency Mode", false, "Stops all ray tracing and effects until you switch it off.");
+        toggle("emAuto", "Automatic trigger", true, "On sustained slow frames, or high GPU/CPU load with high memory use.");
+        slider("emFrameMs", "Slow frame time", 25, 200, 60, " ms", "Average frame time that counts as overload.");
+        slider("emLoad", "GPU or CPU load", 50, 100, 90, "%", "Counts only together with the memory limit.");
+        slider("emRam", "Memory limit", 1, 32, 3, " GB", "All of Minecraft, MetalRender included.");
+        slider("emSustain", "Trigger after", 2, 30, 5, " s", "");
+        slider("emRecover", "Recover after", 10, 300, 30, " s", "Automatic only. A quick relapse keeps it on.");
 
         section = "Global illumination";
         slider("lightBounces", "Light bounces", 0, 6, 1, "", "0 keeps only ambient occlusion, 1 stops after one bounce. From 2 on light keeps bouncing, at the same cost.");

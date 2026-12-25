@@ -76,7 +76,7 @@ public final class Acoustics {
 
     /** Client thread, every tick: read the world, then hand over to the sound thread. */
     public static void tick(ChannelAccess channels, ListenerTransform ears) {
-        boolean on = Config.on("acoustics");
+        boolean on = Config.on("acoustics") && !MetalRT.emergency();
         Minecraft mc = Minecraft.getInstance();
         applySpatial(mc, on ? Config.get("acSpatial") : 0);
         if (on ? !start() : !ready) return;
@@ -161,7 +161,7 @@ public final class Acoustics {
         List<AcousticSource> live = stream.map(c -> (AcousticSource) (Object) c)
                 .filter(s -> s.metalrt$position() != null).toList();
         var grid = GRID.snapshot;
-        if (!Config.on("acoustics") || grid == null) {
+        if (!Config.on("acoustics") || MetalRT.emergency() || grid == null) {
             if (applied) {
                 live.forEach(Acoustics::detach);
                 applied = false;
