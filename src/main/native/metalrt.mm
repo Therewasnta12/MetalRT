@@ -38,9 +38,12 @@ static std::vector<uint32_t> gPendingQuads;
 // quads are solid, how many glass (the rest is water), first quad in the sent corners or -1 if they are unchanged
 static const int kSection = 11;
 static std::vector<int32_t> gPendingSections;
+struct Box { simd_float3 lo, hi; };
+
 struct Blas {
     int32_t version;
     id<MTLAccelerationStructure> accel[3];  // solid, glass, water; nil where there is none
+    Box glass;  // around the glass, relative to the section
 };
 static id<MTLResidencySet> gSceneResident;  // the scene's structures: thousands, so only touched when it changes
 static id<MTLBuffer> gCells;  // light remembered per block face, see Cell in rt.metal
@@ -50,6 +53,7 @@ static std::unordered_map<uint64_t, Blas> gSections;
 static NSArray<id<MTLAccelerationStructure>> *gUsed;  // everything the instance structure points at
 static bool gPending = false;
 static bool gGlass = false;  // any in the scene? if not, the rays that look for it are skipped
+static std::vector<Box> gGlassBoxes;  // one per section that has any
 
 // Metal 4 objects for tracing. Nothing is tracked or retained for us, so each frame in flight keeps its own.
 struct Frame {
@@ -90,6 +94,8 @@ static std::atomic<float> gGpuMs{0};
 static std::vector<float> gFluids;  // struct Fluids in rt.metal
 static id<MTLRenderPipelineState> gDropPipe, gCrownPipe;
 static const NSUInteger kFluidsAt = 3072, kFluidsMax = 32 + 16 * 80;  // in the constants buffer
+static const NSUInteger kGlassAt = 4608, kGlassMax = 64;  // glassOnScreen: how many, then a float4 each
+static_assert(kFluidsAt + kFluidsMax <= kGlassAt, "fluid and glass data overlap");
 static std::vector<float> gEntityVerts;  // posed entity quads, replaced every frame
 
 // gLight/gRefl: slots 0 and 1 are history, slot 2 is the raw trace
@@ -190,7 +196,7 @@ static NSString *setup(id<MTLDevice> device, NSString *source) {
     for (Frame &f : gFrames) {
         f.allocator = [device newCommandAllocator];
         f.cb = [device newCommandBuffer];
-        f.constants = [device newBufferWithLength:kFluidsAt + kFluidsMax options:MTLResourceStorageModeShared];
+        f.constants = [device newBufferWithLength:kGlassAt + 16 * (kGlassMax + 1) options:MTLResourceStorageModeShared];
         f.resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
         if (!f.allocator || !f.cb || !f.constants || !f.resident) return @"could not create Metal 4 objects";
         for (int i = 0; i < 6; i++) ((int *)((char *)f.constants.contents + 1024))[i * 4] = kConstants[i];
@@ -240,6 +246,7 @@ static void buildScene(id<MTLCommandBuffer> cb) {
     }
 
     gGlass = false;
+    gGlassBoxes.clear();
     std::unordered_map<uint64_t, Blas> next;
     NSMutableArray<id<MTLAccelerationStructure>> *used = [NSMutableArray new];
     std::vector<MTLAccelerationStructureUserIDInstanceDescriptor> instances;
@@ -266,13 +273,18 @@ static void buildScene(id<MTLCommandBuffer> cb) {
         // each kind gets its own structure and mask bit: rays that ignore water or glass never enter it
         const NSUInteger counts[3] = {(NSUInteger)s[8], (NSUInteger)s[9], (NSUInteger)(s[4] - s[8] - s[9])};
         auto old = gSections.find(key);
-        Blas blas = {s[2], {nil, nil, nil}};
+        Blas blas = {s[2], {nil, nil, nil}, {}};
         if (old != gSections.end() && old->second.version == s[2]) blas = old->second;
         else {
             auto sent = gPendingVerts.find(key);
             if (sent == gPendingVerts.end() || sent->second.version != s[2]) continue;
             id<MTLBuffer> verts = [gDevice newBufferWithBytes:sent->second.verts.data() length:sent->second.verts.size() * 4
                                                       options:MTLResourceStorageModeShared];
+            blas.glass = {simd_make_float3(INFINITY, INFINITY, INFINITY), simd_make_float3(-INFINITY, -INFINITY, -INFINITY)};
+            for (const float *p = sent->second.verts.data() + counts[0] * 12, *end = p + counts[1] * 12; p < end; p += 3) {
+                simd_float3 v = simd_make_float3(p[0], p[1], p[2]);
+                blas.glass = {simd_min(blas.glass.lo, v), simd_max(blas.glass.hi, v)};
+            }
             NSUInteger at = 0;
             for (int kind = 0; kind < 3; at += counts[kind++]) {
                 if (!counts[kind]) continue;
@@ -299,6 +311,11 @@ static void buildScene(id<MTLCommandBuffer> cb) {
         next[key] = blas;
 
         gGlass |= counts[1] > 0;
+        if (counts[1]) {
+            simd_float3 origin;
+            memcpy(&origin, s + 5, 12);
+            gGlassBoxes.push_back({blas.glass.lo + origin, blas.glass.hi + origin});
+        }
         NSUInteger first = s[3];
         for (int kind = 0; kind < 3; first += counts[kind++]) {
             if (!blas.accel[kind]) continue;
@@ -481,9 +498,12 @@ static void collect(Frame &f) {
     f.passes.clear();
 }
 
+// passes the other shader lacks run as built in
+static id<MTLComputePipelineState> pipeOf(NSString *name) { return (gUse ? gOthers[gUse - 1][name] : nil) ?: gPipes[name]; }
+
 static void run(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name, id<MTLTexture> sizeOf,
                 NSArray<id<MTLTexture>> *textures, int constant = 0) {
-    id<MTLComputePipelineState> pipe = (gUse ? gOthers[gUse - 1][name] : nil) ?: gPipes[name];  // passes the other shader lacks run as built in
+    id<MTLComputePipelineState> pipe = pipeOf(name);
     if (!pipe) return;  // the older shader of an A/B run has no such pass
     for (NSUInteger i = 0; i < textures.count; i++) [gTable setTexture:textures[i].gpuResourceID atIndex:i];
     int slot = 0;
@@ -511,10 +531,10 @@ static void sortTiles(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *nam
     [gTable setAddress:gTiles.gpuAddress atIndex:10];
     [gTable setAddress:gTiles.gpuAddress + 16 * kTileLists atIndex:11];
     [enc setArgumentTable:gTable];
-    [enc setComputePipelineState:gPipes[@"tileResetKernel"]];
+    [enc setComputePipelineState:pipeOf(@"tileResetKernel")];
     [enc dispatchThreads:MTLSizeMake(kTileLists, 1, 1) threadsPerThreadgroup:MTLSizeMake(kTileLists, 1, 1)];
     barrier(enc);
-    [enc setComputePipelineState:gPipes[name]];
+    [enc setComputePipelineState:pipeOf(name)];
     [enc dispatchThreads:MTLSizeMake((target.width + 7) / 8, (target.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     finishPass(enc, f, name);
 }
@@ -527,7 +547,7 @@ static void runTiles(id<MTL4ComputeCommandEncoder> enc, Frame &f, NSString *name
     while (slot < 5 && kConstants[slot] != constant) slot++;
     [gTable setAddress:f.constants.gpuAddress + 1024 + 16 * slot atIndex:2];
     [gTable setAddress:gTiles.gpuAddress + 16 * kTileLists + 4 * list * tilesIn(target) atIndex:10];
-    [enc setComputePipelineState:gPipes[name]];
+    [enc setComputePipelineState:pipeOf(name)];
     [enc setArgumentTable:gTable];
     [enc dispatchThreadgroupsWithIndirectBuffer:gTiles.gpuAddress + 16 * list threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     finishPass(enc, f, name, constant);
@@ -578,6 +598,40 @@ static id<MTL4ComputeCommandEncoder> drawSplashes(id<MTL4ComputeCommandEncoder> 
                visibilityOptions:MTL4VisibilityOptionDevice];
     stamp(enc, f, "splashes");
     return enc;
+}
+
+// The parts of the picture that can show glass (from and to, 0-1), so only those look for it. Never too small.
+static void glassOnScreen(const float *u, float *out) {
+    simd_float4x4 viewProj;
+    memcpy(&viewProj, u + 16, 64);
+    simd_float3 eye = simd_make_float3(u[48], u[49], u[50]);
+    simd_float4 *rects = (simd_float4 *)out + 1;
+    const simd_float4 all = simd_make_float4(0, 0, 1, 1);
+    uint32_t n = 0;
+    for (const Box &b : gGlassBoxes) {
+        simd_float3 lo = b.lo - eye - 0.05f, hi = b.hi - eye + 0.05f;
+        if (simd_length(simd_max(simd_max(lo, -hi), 0.0f)) > 64) continue;  // as far as reflectKernel looks
+        simd_float2 from = simd_make_float2(INFINITY, INFINITY), to = -from;
+        int behind = 0;
+        for (int i = 0; i < 8; i++) {
+            simd_float4 c = simd_mul(viewProj, simd_make_float4(i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z, 1));
+            if (c.w < 0.01f) {
+                behind++;
+                continue;
+            }
+            simd_float2 at = c.xy / c.w * 0.5f + 0.5f;
+            from = simd_min(from, at);
+            to = simd_max(to, at);
+        }
+        if (behind == 8) continue;
+        if (behind || n == kGlassMax) {  // reaches past the camera, or too many to list
+            rects[0] = all;
+            n = 1;
+            break;
+        }
+        if (to.x > 0 && to.y > 0 && from.x < 1 && from.y < 1) rects[n++] = simd_make_float4(from, to);
+    }
+    memcpy(out, &n, 4);
 }
 
 #define JNI(name) Java_dev_metalrt_Native_##name
@@ -1039,6 +1093,8 @@ extern "C" JNIEXPORT jstring JNICALL JNI(render)(JNIEnv *env, jclass, jlong mrCo
             r = orf;
         }
         if (mirrors) {
+            glassOnScreen(u, (float *)((char *)f.constants.contents + kGlassAt));
+            [gTable setAddress:f.constants.gpuAddress + kGlassAt atIndex:2];
             sortTiles(enc, f, @"reflectTilesKernel", @[ gGeom[cur], gMat, gSpec[2] ], gSpec[2]);
             runTiles(enc, f, @"reflectClearKernel", 1, gSpec[2], @[ gSpecGeom[cur] ]);
             runTiles(enc, f, @"reflectKernel", 0, gSpec[2], @[ gDepth, gColor, gField, gSpec[2], gSpecGeom[cur],

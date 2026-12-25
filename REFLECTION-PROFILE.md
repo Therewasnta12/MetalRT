@@ -1,6 +1,6 @@
 # Reflection performance: where the GPU time goes
 
-Investigation only. No renderer code was changed. Measured on `perf-engine` at `caa9135` (the corrected Phase 1).
+The three proposals below are now implemented on this branch. All numbers here are from before that, measured on `perf-engine` at `caa9135` (the corrected Phase 1).
 
 ## Summary
 
@@ -80,4 +80,4 @@ Reflections re-measure the light on surfaces the cache already knows. Do it a qu
 
 ## Found on the way
 
-`METALRT_AB`, the built-in shader comparison, does not switch passes that run on tiles. `runTiles` in `metalrt.mm` always uses the built-in shader, so comparisons of reflection passes show no difference. It is a one-line fix, not made here. The before/after numbers in pull request 12 use separate builds and are not affected.
+`METALRT_AB`, the built-in shader comparison, did not switch passes that run on tiles. `runTiles` in `metalrt.mm` always uses the built-in shader, so comparisons of reflection passes show no difference. Fixed on this branch. The before/after numbers in pull request 12 use separate builds and are not affected.
