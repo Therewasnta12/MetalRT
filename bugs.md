@@ -13,4 +13,10 @@
 - Water effect dont show well when a leaf or leaves are in the way
 - Clouds arnt moving
 - Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole
-- Shading is weird sometimes and just only applies darkness to 2 or 3 walls instead of all when acceptable 
+- Shading is weird sometimes and just only applies darkness to 2 or 3 walls instead of all when acceptable
+- instead of shutting down RT when gpu is at 100%, it should look at the stress
+- Lava texture is broken, it flwoing one doesnt show
+- Dropped items dont have a shadow
+- With the effect distance set to 32 chunks, it doesnt do all for some reaosn
+- Metalredner 0.20 MS MetalRT 30ms
+- water effects only load when your close for some reason
