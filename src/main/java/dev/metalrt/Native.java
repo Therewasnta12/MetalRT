@@ -20,6 +20,15 @@ final class Native {
 
     static native void restore(long mrContext, long colorTexture);
 
+    /** Frees textures and ray tracing structures; false while the GPU still uses them, so ask again. */
+    static native boolean release();
+
+    /** Whole GPU utilisation in percent, -1 if unknown. */
+    static native int gpuLoad();
+
+    /** Memory footprint of the whole game process, as Activity Monitor shows it. */
+    static native long memoryBytes();
+
     static native float gpuMillis();
 
     static native float interpMillis();

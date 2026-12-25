@@ -104,6 +104,31 @@ public class RtGameTest implements FabricClientGameTest {
                 shot(context, "day-" + time[0] + "-shadow");
                 Config.set("debug", 0);
             }
+            // Emergency Mode: stops and releases, then comes back without a restart
+            long before = Native.memoryBytes();
+            Config.set("emergency", 1);
+            context.waitTicks(40);
+            shot(context, "emergency-on");
+            System.out.println("MetalRT emergency: " + before / 1000000 + " -> " + Native.memoryBytes() / 1000000
+                    + " MB, GPU " + Native.gpuLoad() + "%");
+            Config.set("emergency", 0);
+            context.waitTicks(80);
+            shot(context, "emergency-off");
+            // the automatic trigger, with limits any running game exceeds
+            Config.set("emRam", 1);
+            Config.set("emFrameMs", 25);
+            Config.set("emLoad", 50);
+            Config.set("emSustain", 2);
+            context.waitTicks(500);
+            System.out.println("MetalRT auto trigger engaged: " + MetalRT.AUTO.engaged);
+            context.runOnClient(mc -> mc.setScreenAndShow(new SettingsScreen(null)));
+            context.waitTicks(5);
+            shot(context, "emergency-settings");
+            context.runOnClient(mc -> mc.setScreenAndShow(null));
+            if (MetalRT.emergency()) context.runOnClient(mc -> MetalRT.toggleEmergency());
+            context.waitTicks(100);
+            if (MetalRT.emergency()) throw new AssertionError("switched off by the user, came straight back");
+            for (var s : Config.SETTINGS) if (s.key().startsWith("em")) Config.set(s.key(), s.def());
             server.runCommand("time set 12000");
             Config.set("dynamicSun", 0);
             context.waitTicks(40);

@@ -11,7 +11,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** Every setting is an int; the table below drives the file, the screen and the shader values. */
 final class Config {
@@ -31,9 +30,6 @@ final class Config {
     /** What automatic quality may lower, and how far at its strongest. It never touches anything else. */
     private static final Map<String, Integer> FLOORS = Map.of("cloudQuality", 0, "fogQuality", 0, "rays", 1,
             "lightBounces", 1, "shadowQuality", 0, "precipQuality", 0);
-    /** Switched off as one by Emergency mode, whatever the player or a preset chose. */
-    private static final Set<String> EMERGENCY = Set.of("atmosphere", "skyLight", "aerial", "clouds", "cloudShadows", "cloudAnim", "sunMoon",
-            "stars", "fog", "fogShafts", "rain", "snow", "snowCover", "wet", "lightning", "windFx");
     /** 0 leaves everything as chosen, 1 is the cheapest automatic quality goes. */
     static float relief;
     private static String section;
@@ -58,7 +54,6 @@ final class Config {
     static {
         section = "General";
         toggle("enabled", "Ray tracing", true, "Master switch.");
-        toggle("emergency", "Emergency mode", false, "Stops all sky, cloud, fog and weather work on the GPU. Minecraft's own show instead.");
         choice("preset", "Preset", 0, "Your own settings are kept: choose Custom to get them back.",
                 "Custom", "Low", "Medium", "High", "Ultra");
         toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
@@ -72,6 +67,13 @@ final class Config {
         choice("debug", "Debug view", 0, "Show one layer of the effect.",
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
                 "Interpolated frame", "Colored lights");
+        toggle("emergency", "Emergency Mode", false, "Stops all ray tracing and effects until you switch it off.");
+        toggle("emAuto", "Automatic trigger", true, "On sustained slow frames, or high GPU/CPU load with high memory use.");
+        slider("emFrameMs", "Slow frame time", 25, 200, 60, " ms", "Average frame time that counts as overload.");
+        slider("emLoad", "GPU or CPU load", 50, 100, 90, "%", "Counts only together with the memory limit.");
+        slider("emRam", "Memory limit", 1, 32, 3, " GB", "All of Minecraft, MetalRender included.");
+        slider("emSustain", "Trigger after", 2, 30, 5, " s", "");
+        slider("emRecover", "Recover after", 10, 300, 30, " s", "Automatic only. A quick relapse keeps it on.");
 
         section = "Sky";
         toggle("atmosphere", "Realistic sky", true, "Physically based air: sunsets, twilight, haze. Off shows Minecraft's sky.");
@@ -244,7 +246,6 @@ final class Config {
 
     /** The value to render with: the chosen one, or less while automatic quality is easing the load. */
     static int get(String key) {
-        if (EMERGENCY.contains(key) && VALUES.get("emergency") != 0) return 0;
         int v = chosen(key);
         Integer floor = relief > 0 ? FLOORS.get(key) : null;
         return floor == null || v <= floor ? v : Math.round(v + (floor - v) * relief);

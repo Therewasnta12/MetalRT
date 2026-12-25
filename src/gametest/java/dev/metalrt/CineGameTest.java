@@ -132,6 +132,9 @@ public class CineGameTest implements FabricClientGameTest {
             if (off.startsWith("emergency")) context.takeScreenshot("w-emergency");
             was.forEach(Config::set);
         }
+        context.waitTicks(80);
+        context.takeScreenshot("w-after-emergency");
+        check(context.computeOnClient(mc -> MetalRT.ownsSky()) && !MetalRT.hasFailed());
 
         // gradual: snow builds up while it falls, then melts
         Weather.instant = false;

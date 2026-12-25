@@ -6,10 +6,15 @@ import net.fabricmc.fabric.api.resource.v1.pack.PackActivationType;
 import net.fabricmc.loader.api.FabricLoader;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.platform.FramerateLimitTracker;
 import com.pebbles_boon.metalrender.api.FrameContext;
+import com.sun.management.OperatingSystemMXBean;
 import com.pebbles_boon.metalrender.api.MetalRenderApi;
 import com.pebbles_boon.metalrender.api.ShaderHost;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.minecraft.client.KeyMapping;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.debug.DebugScreenEntries;
@@ -25,6 +30,7 @@ import org.joml.Matrix4f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -52,6 +58,62 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private long context, colorHandle;
     private boolean rendered, inserted;
     private int generated;
+    static final Emergency AUTO = new Emergency();
+    private static String autoReason = "";
+    private boolean released;
+    private int frames;
+    private long sampleStart, settleUntil;
+    private ClientLevel sampledLevel;
+
+    static boolean emergency() {
+        return Config.on("emergency") || AUTO.engaged;
+    }
+
+    static void toggleEmergency() {
+        boolean on = !emergency();
+        Config.set("emergency", on ? 1 : 0);
+        if (!on) AUTO.dismiss();
+        Config.save();
+    }
+
+    /** Once a second: feed the automatic trigger with what the machine is doing. */
+    private void watch(Minecraft mc) {
+        if (!Config.on("emAuto")) AUTO.reset();
+        long now = System.nanoTime();
+        var limiter = mc.getFramerateLimitTracker();
+        // menus, throttling and world loading say nothing about the load of playing
+        if (mc.level != sampledLevel) settleUntil = now + 15_000_000_000L;
+        sampledLevel = mc.level;
+        if (!Config.on("emAuto") || !Config.on("enabled") || Config.on("emergency") || failed || mc.level == null
+                || mc.gui.screen() != null || mc.isPaused() || !mc.isWindowActive() || now < settleUntil
+                || limiter.getThrottleReason() != FramerateLimitTracker.FramerateThrottleReason.NONE) {
+            sampleStart = now;
+            frames = 0;
+            return;
+        }
+        double seconds = (now - sampleStart) / 1e9;
+        if (seconds < 1) return;
+        double frameMs = seconds * 1000 / Math.max(frames, 1);
+        sampleStart = now;
+        frames = 0;
+        // a frame cap the player chose must not look like slowness
+        double slow = Math.max(Config.get("emFrameMs"), 1500.0 / Math.max(limiter.getFramerateLimit(), 1));
+        int gpu = Native.gpuLoad(), limit = Config.get("emLoad");
+        double cpu = ManagementFactory.getOperatingSystemMXBean() instanceof OperatingSystemMXBean os
+                ? os.getCpuLoad() * 100 : -1;
+        double load = Math.max(gpu, cpu), gb = Native.memoryBytes() / (double) (1L << 30);
+        boolean full = gb > Config.get("emRam"), was = AUTO.engaged;
+        AUTO.step(seconds, frameMs > slow || load > limit && full,
+                frameMs < slow * 0.75 && !(load > limit - 10 && full), Config.get("emSustain"), Config.get("emRecover"));
+        if (AUTO.engaged == was) return;
+        settleUntil = now + 10_000_000_000L; // switching itself costs time: chunks are meshed again
+        autoReason = String.format(java.util.Locale.ROOT, "%.0f ms frames, GPU %d%%, CPU %.0f%%, %.1f GB",
+                frameMs, gpu, cpu, gb);
+        String text = !AUTO.engaged ? "MetalRT: load is back to normal, Emergency Mode off"
+                : "MetalRT Emergency Mode on (" + autoReason + ")" + (AUTO.latched ? ", stays on until switched off" : "");
+        LOG.info(text);
+        if (mc.player != null) mc.player.sendSystemMessage(Component.literal(text));
+    }
 
     @Override
     public void onInitializeClient() {
@@ -75,7 +137,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         var f3 = DebugScreenEntries.register(Identifier.fromNamespaceAndPath("metalrt", "info"), (lines, level, a, b) -> {
             if (!Config.on("f3")) return;
             var group = Identifier.fromNamespaceAndPath("metalrt", "info");
-            lines.addToGroup(group, "MetalRT: " + (failed ? "disabled, see log" : !isActive() ? "off"
+            lines.addToGroup(group, "MetalRT: " + (failed ? "disabled, see log" : Config.on("emergency") ? "Emergency Mode (manual)"
+                    : AUTO.engaged ? "Emergency Mode (auto: " + autoReason + ")" : !isActive() ? "off"
                     : String.format(java.util.Locale.ROOT, "%.1f ms GPU", Native.gpuMillis())));
             if (!isActive()) return;
             lines.addToGroup(group, "Metal 4 ray tracing, "
@@ -87,15 +150,25 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                     + Math.round(mesher.reach / 16) + " chunk reach");
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> cine.weather.restoreClock(server));
+        var key = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.metalrt.emergency", InputConstants.KEY_F8, KeyMapping.Category.MISC));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (key.consumeClick()) {
+                toggleEmergency();
+                if (mc.player != null) mc.player.sendSystemMessage(
+                        Component.literal("MetalRT Emergency Mode " + (emergency() ? "on" : "off")));
+            }
             // shown with F3 without hunting for it in the debug options
             if (mc.debugEntries.getStatus(f3) == DebugScreenEntryStatus.NEVER && Config.on("f3")) {
                 mc.debugEntries.setStatus(f3, DebugScreenEntryStatus.IN_OVERLAY);
             }
             if (mc.gui.screen() == null) applyPack(mc);
+            watch(mc);
+            if (!emergency()) released = false;
             if (!isActive()) {
                 mesher.tick(null, null);
                 historyValid = false;
+                if (emergency() && !released) released = Native.release();
             } else if (mc.player != null) {
                 long start = System.nanoTime();
                 mesher.tick(mc.level, mc.player.blockPosition());
@@ -134,7 +207,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     @Override
     public boolean isActive() {
-        return !failed && Config.on("enabled") && Minecraft.getInstance().level != null && MetalRenderApi.isBackendMode();
+        return !failed && Config.on("enabled") && !emergency() && Minecraft.getInstance().level != null && MetalRenderApi.isBackendMode();
     }
 
     private int aaMode() {
@@ -185,6 +258,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     public static void beforePresent() {
         var self = instance;
         if (self == null) return;
+        self.frames++;
         Minecraft mc = Minecraft.getInstance();
         boolean ready = self.rendered && Config.on("frameGen") && self.isActive() && mc.gui.screen() == null;
         self.rendered = false;
@@ -232,7 +306,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     @Override
     public void onFrameEnd() {
-        if (frame == null || !mesher.hasScene) return;
+        if (frame == null || !mesher.hasScene || !isActive()) return;
         try {
             render(frame);
         } catch (Throwable t) {

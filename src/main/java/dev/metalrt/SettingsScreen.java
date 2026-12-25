@@ -33,7 +33,7 @@ final class SettingsScreen extends Screen {
     }
 
     private List<Config.Setting> shown() {
-        return Config.SETTINGS.stream().filter(s -> s.section().equals(tabs.get(tab))).toList();
+        return Config.SETTINGS.stream().filter(s -> s.section().equals(tabs.get(tab)) && !s.key().equals("emergency")).toList();
     }
 
     private int listTop() {
@@ -66,6 +66,10 @@ final class SettingsScreen extends Screen {
         }
 
         g.disableScissor();
+        boolean em = MetalRT.emergency();
+        g.fill(right - 128, top + 3, right - 6, top + 20, em ? 0xFFD9362F : 0xFF4A2326);
+        g.centeredText(font, "Emergency: " + (Config.on("emergency") ? "ON" : em ? "AUTO" : "OFF"), right - 67, top + 8,
+                0xFFFFFFFF);
 
         String help = "";
         int x0 = left + SIDE + 8, x1 = right - 8;
@@ -107,6 +111,10 @@ final class SettingsScreen extends Screen {
         double mx = event.x(), my = event.y();
         if (in(mx, my, right - 60, bottom - 20, right - 8, bottom - 4)) {
             onClose();
+            return true;
+        }
+        if (in(mx, my, right - 128, top + 3, right - 6, top + 20)) {
+            MetalRT.toggleEmergency();
             return true;
         }
         for (int i = 0; i < tabs.size(); i++) {
