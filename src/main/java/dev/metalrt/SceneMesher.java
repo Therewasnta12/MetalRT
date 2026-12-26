@@ -87,6 +87,8 @@ final class SceneMesher {
     private final ArrayDeque<int[]> queue = new ArrayDeque<>();
     private final List<int[]> waiting = new ArrayList<>(); // in range, but their chunk has not arrived
     private final LongLinkedOpenHashSet stale = new LongLinkedOpenHashSet(); // meshed sections that have changed since
+    private static final int PLANT_CHUNKS = 8; // further out a plant's shadow is too small to see, and costs faces and rays
+    private final Set<Long> bare = new HashSet<>(); // sections meshed without their plants
     private final Map<BlockState, Look> looks = new IdentityHashMap<>();
     private final BlockState[] states = new BlockState[4096]; // the section being meshed
     private ClientLevel level;
@@ -183,6 +185,7 @@ final class SceneMesher {
             dirty = false;
             sent.clear();
             stale.clear();
+            bare.clear();
             looks.clear();
             Cutout.clear(); // a resource reload brings new models
             lamps.clear();
@@ -198,6 +201,8 @@ final class SceneMesher {
             waiting.clear();
             // whole columns stay: dropping by height emptied the scene for anyone flying
             meshes.keySet().removeIf(k -> Math.abs(SectionPos.x(k) - cx) > radius || Math.abs(SectionPos.z(k) - cz) > radius);
+            bare.retainAll(meshes.keySet());
+            for (long k : bare) if (near(SectionPos.x(k), SectionPos.z(k))) stale.add(k);
             dirty = true;
         }
         if (queue.isEmpty()) {
@@ -303,8 +308,14 @@ final class SceneMesher {
         return ((x | y | z) & ~15) == 0 ? states[y << 8 | z << 4 | x] : level.getBlockState(at);
     }
 
+    private boolean near(int sx, int sz) {
+        return Math.max(Math.abs(sx - SectionPos.x(centre)), Math.abs(sz - SectionPos.z(centre))) <= PLANT_CHUNKS;
+    }
+
     private Mesh mesh(LevelChunkSection section, int bx, int by, int bz) {
-        long start = System.nanoTime();
+        long start = System.nanoTime(), here = SectionPos.asLong(bx >> 4, by >> 4, bz >> 4);
+        boolean plants = near(bx >> 4, bz >> 4);
+        bare.remove(here);
         for (int i = 0; i < 4096; i++) states[i] = section.getBlockState(i & 15, i >> 8, i >> 4 & 15);
         int[] out = new int[256];
         int quads = 0;
@@ -336,7 +347,8 @@ final class SceneMesher {
                     int props = water ? look.waterProps() : look.props();
                     int count = cube || liquid ? 1 : boxes.size(), before = quads;
                     float[] corners = liquid ? fluidCorners(fluid.getType(), x, y, z, pos) : null;
-                    if (shape != null) {
+                    if (shape != null && look.plant() && !plants) bare.add(here);
+                    else if (shape != null) {
                         Vec3 at = state.getOffset(pos);
                         float ox = x + (float) at.x, oy = y + (float) at.y, oz = z + (float) at.z;
                         color = lit(color, pos);
