@@ -11,4 +11,9 @@
 - Metalredner 0.20 MS MetalRT 30ms
 - Water in the night is like the morning for some reason
 - Water caustics show even when the water aint that deep
-- 
+- Lava texure is very broken
+- Allowable set amount of RT set should be up to what currentlt render is set to or synced with MR
+- improve core and thread spread
+- i messaed up emergency mode, gotta fix that when i feel like it
+- when MetalRTS isnt being used make it say "MetalRTS is reciving some coffee", "MetalRTS is begging pebbles to fix Metalrender", "MetalRTS is chilling", "MetalRTS got struck by lighting", "metalRTS died to a kernal panic", etc  
+- on boot everytime, ask the player if they want to play n adaptive settings mode or manual, manual permits the user to control all settings, adaptive looks at CPU, GPU, and RAM usage and stress to adaptivly change settings to insure perofrmace, these are primary settings that should not be turned off unless the user's mac is avbout to explode, primary settings: Water phyics, realisitic weather, water impacts, realisic sky, and realisic clouds, 
