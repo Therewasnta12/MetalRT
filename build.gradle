@@ -49,9 +49,20 @@ tasks.register('compileNative', Exec) {
             '-o', nativeDir.get().file('jar/libmetalrt.dylib').asFile.path
 }
 
+// The Liquid Glass settings menu is its own library, so ray tracing still loads if it cannot.
+tasks.register('compileUi', Exec) {
+    inputs.file 'src/main/native/settings.swift'
+    outputs.file nativeDir.map { it.file('ui/libmetalrtui.dylib') }
+    doFirst { nativeDir.get().dir('ui').asFile.mkdirs() }
+    commandLine 'xcrun', '--sdk', 'macosx', 'swiftc', '-emit-library', '-parse-as-library', '-O', '-swift-version', '5',
+            '-target', 'arm64-apple-macosx26.0', '-module-name', 'MetalRTUI', 'src/main/native/settings.swift',
+            '-o', nativeDir.get().file('ui/libmetalrtui.dylib').asFile.path
+}
+
 processResources {
     dependsOn 'checkShaders', 'checkAcousticShader'
     from(tasks.named('compileNative'))
+    from(tasks.named('compileUi'))
     from('src/main/native/rt.metal')
     from('src/main/native/cinematic.metal')
     from('src/main/native/record.metal')

@@ -7,7 +7,7 @@ import net.minecraft.network.chat.Component;
 
 import java.util.List;
 
-/** Dark panel with a tab sidebar and one card per setting, in the manner of MetalRender's video settings. */
+/** Liquid Glass through {@link GlassMenu}; the panel drawn here is what shows if that cannot load. */
 final class SettingsScreen extends Screen {
     private static final int CARD = 26, GAP = 4, SIDE = 132, CONTROL = 110;
     private static final int ACCENT = 0xFF4C8DFF, PANEL = 0xF0101218, TEXT = 0xFFE8ECF4, DIM = 0xFF8A93A6;
@@ -17,6 +17,9 @@ final class SettingsScreen extends Screen {
     private int tab, scroll, tabScroll;
     private Config.Setting dragging;
     private int left, top, right, bottom;
+
+    private boolean glass;
+    private String emergency;
 
     SettingsScreen(Screen parent) {
         super(Component.literal("MetalRT Ray Tracing"));
@@ -30,6 +33,37 @@ final class SettingsScreen extends Screen {
         top = (height - h) / 2;
         right = left + w;
         bottom = top + h;
+        emergency = emergency(); // init runs again on every resize; opening twice only refreshes
+        glass = GlassMenu.open(emergency);
+    }
+
+    private static String emergency() {
+        return Config.on("emergency") ? "ON" : MetalRT.emergency() ? "AUTO" : "OFF";
+    }
+
+    /** No blur or dimming over the world: the glass needs something to refract. */
+    @Override
+    public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+        if (!glass || minecraft.level == null) super.extractBackground(g, mouseX, mouseY, partialTick);
+    }
+
+    private void glassFrame() {
+        boolean changed = false;
+        for (String event : GlassMenu.poll()) {
+            if (event.equals("done")) {
+                onClose();
+                return;
+            }
+            if (event.equals("emergency")) {
+                MetalRT.toggleEmergency();
+            } else {
+                String[] pair = event.split("=");
+                Config.set(pair[0], Integer.parseInt(pair[1]));
+                // a preset moves many other values
+                if (pair[0].equals("preset")) changed = true;
+            }
+        }
+        if (changed || !emergency.equals(emergency())) GlassMenu.update(emergency = emergency());
     }
 
     private List<Config.Setting> shown() {
@@ -50,6 +84,10 @@ final class SettingsScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+        if (glass) {
+            glassFrame();
+            return;
+        }
         g.fill(left, top, right, bottom, PANEL);
         g.outline(left, top, right - left, bottom - top, 0xFF2A2F3D);
         g.fill(left + 1, top + 1, right - 1, top + 22, 0xFF181B24);
@@ -68,7 +106,7 @@ final class SettingsScreen extends Screen {
         g.disableScissor();
         boolean em = MetalRT.emergency();
         g.fill(right - 128, top + 3, right - 6, top + 20, em ? 0xFFD9362F : 0xFF4A2326);
-        g.centeredText(font, "Emergency: " + (Config.on("emergency") ? "ON" : em ? "AUTO" : "OFF"), right - 67, top + 8,
+        g.centeredText(font, "Emergency: " + emergency(), right - 67, top + 8,
                 0xFFFFFFFF);
 
         String help = "";
@@ -108,6 +146,7 @@ final class SettingsScreen extends Screen {
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (glass) return true;
         double mx = event.x(), my = event.y();
         if (in(mx, my, right - 60, bottom - 20, right - 8, bottom - 4)) {
             onClose();
@@ -165,6 +204,7 @@ final class SettingsScreen extends Screen {
 
     @Override
     public boolean mouseScrolled(double x, double y, double dx, double dy) {
+        if (glass) return true;
         if (x < left + SIDE) {
             tabScroll = Math.clamp(tabScroll - (int) (dy * 14), 0, Math.max(0, tabs.size() * 20 - (listBottom() - listTop())));
             return true;
@@ -181,6 +221,7 @@ final class SettingsScreen extends Screen {
 
     @Override
     public void removed() {
+        if (glass) GlassMenu.close();
         Config.save();
     }
 }
