@@ -5,7 +5,7 @@ MetalRTS is a mod that relies on another mod called MetalRender developed by Peb
 
 # 1. Author credits (section 7(b))
 
-If you convey work based on this, in source or object form, you must preserve:
+If you work is based on this, in source or object form, you must preserve:
 
 the copyright notice "Copyright © 2026 Therewasnta12";
 
