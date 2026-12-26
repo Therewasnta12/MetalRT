@@ -148,7 +148,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
             if (Config.on("frameGen")) lines.addToGroup(group, "Frame interpolation: "
                     + String.format(java.util.Locale.ROOT, "%.1f ms", Native.interpMillis()));
             lines.addToGroup(group, mesher.sections + " sections, " + mesher.quads() + " quads, "
-                    + Math.round(mesher.reach / 16) + " chunk reach");
+                    + Math.round(mesher.reach / 16) + " chunk reach (set to " + Config.get("distance") + ", render distance "
+                    + net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance() + ")");
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> cine.weather.restoreClock(server));
         var key = KeyMappingHelper.registerKeyMapping(
