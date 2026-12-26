@@ -351,7 +351,7 @@ final class SceneMesher {
                             }
                             out[to + 12] = color;
                             // plants are lit like leaves: evenly, their crossed planes have no useful normal
-                            out[to + 13] = props | (look.faces()[r] << 1 | (look.plant() ? 16 : 0)) << 24;
+                            out[to + 13] = props | ((look.plant() ? 6 : look.faces()[r]) << 1 | (look.plant() ? 16 : 0)) << 24; // face 6: a plant
                             quads++;
                         }
                     }

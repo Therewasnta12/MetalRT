@@ -155,7 +155,7 @@ struct Hit {
     float3 n;
     float3 albedo;
     float rough, metal, emit;
-    bool water, leaves, glass, ice, listed;
+    bool water, leaves, glass, ice, listed, plant;
     uint face, lightmap;
 };
 
@@ -179,6 +179,8 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, uint mask) {
     h.hit = true;
     h.t = r.distance;
     h.face = (flags >> 1) & 7;
+    h.plant = h.face == 6;
+    if (h.plant) h.face = 1;
     h.n = FACE_N[h.face];
     h.albedo = unpack_unorm4x8_to_float(q.albedo).rgb;
     h.lightmap = q.albedo >> 24;
@@ -190,6 +192,18 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, uint mask) {
     h.glass = (flags & 32) != 0;
     h.ice = (flags & 64) != 0;
     h.listed = (flags & 128) != 0;
+    return h;
+}
+
+// for ambient and leaf shading, where grass and flowers must not count as blocks; clearPath still sees their shadows
+static Hit tracePastPlants(Scene s, float3 o, float3 d, float maxT) {
+    Hit h = trace(s, o, d, maxT, SOLID);
+    for (int i = 0; i < 4 && h.hit && h.plant; i++) {
+        float past = h.t + 0.002;
+        h = trace(s, o + d * past, d, max(maxT - past, 0.002), SOLID);
+        h.t += past;
+    }
+    if (h.plant) h.hit = false;
     return h;
 }
 
@@ -293,9 +307,9 @@ constant uint CELLS = 1 << 18;  // matches the 512 x 512 threads resolveKernel r
 static uint cellKey(constant Uniforms& u, float3 p, Hit h) {
     float3 q = p - h.n * 0.02;
     int3 c = int3(floor(q)) + int3(u.info.yzw);  // the block behind the face
-    // tops and bottoms by half blocks: the two treads of a stair are lit differently
-    if (h.face <= 1) c.y = int(floor(q.y * 2)) + 2 * int(u.info.z);
-    return uint(c.x & 1023) | uint(c.z & 1023) << 10 | uint(c.y & 511) << 20 | (h.face + 1) << 29;
+    // the lower tread of a stair is lit differently from the upper: it takes the one spare face code
+    bool halfway = (h.face == 1 && fract(q.y) < 0.5) || (h.face == 0 && fract(q.y) >= 0.5);
+    return uint(c.x & 1023) | uint(c.z & 1023) << 10 | uint(c.y & 511) << 20 | (halfway ? 7u : h.face + 1) << 29;
 }
 
 static int findCell(device Cell* cells, uint key, bool add) {
@@ -857,7 +871,7 @@ static float sunSeen(constant Uniforms& u, Scene s, primitive_acceleration_struc
         float v;
         if (foliage) {
             // leaves close above only dim foliage: full shadow speckles, none leaves the lower blocks lit
-            Hit block = trace(s, from, d, distant ? 768 : 256, SOLID);
+            Hit block = tracePastPlants(s, from, d, distant ? 768 : 256);
             v = !block.hit ? 1 : block.leaves ? mix(0.35, 0.75, saturate(block.t / 12)) : 0;
         } else v = clearPath(s, from, d, distant ? 768 : 256) ? 1 : 0;  // anything in the way will do
         // from the surface itself, so feet stay attached to their shadow
@@ -940,10 +954,10 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
     for (int i = 0; i < (unlit ? 0 : samples); i++) {
         float index = float(uint(u.camOff.w) % 4096 * uint(stride) + uint(i));
         float3 rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909)));
-        Hit h = trace(s, o, rd, 32, SOLID);
+        Hit h = tracePastPlants(s, o, rd, 32);
         if (h.hit && h.leaves && dot(h.n, rd) > 0) {  // started inside the leaf block next door, like a log in a canopy
             float past = h.t + 0.002;
-            h = trace(s, o + rd * past, rd, 32 - past, SOLID);
+            h = tracePastPlants(s, o + rd * past, rd, 32 - past);
             h.t += past;
         }
         if (h.hit) ao += saturate(1 - h.t / u.p0.z);
