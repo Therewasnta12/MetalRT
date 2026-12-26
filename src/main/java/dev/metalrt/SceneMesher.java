@@ -87,8 +87,8 @@ final class SceneMesher {
     private final ArrayDeque<int[]> queue = new ArrayDeque<>();
     private final List<int[]> waiting = new ArrayList<>(); // in range, but their chunk has not arrived
     private final LongLinkedOpenHashSet stale = new LongLinkedOpenHashSet(); // meshed sections that have changed since
-    private static final int PLANT_CHUNKS = 8; // further out a plant's shadow is too small to see, and costs faces and rays
-    private final Set<Long> bare = new HashSet<>(); // sections meshed without their plants
+    private static final int PLANT_CHUNKS = 8; // further out plant shadows and unlit cave faces are not seen, and cost faces and rays
+    private final Set<Long> bare = new HashSet<>(); // sections meshed without their plants or cave faces
     private final Map<BlockState, Look> looks = new IdentityHashMap<>();
     private final BlockState[] states = new BlockState[4096]; // the section being meshed
     private ClientLevel level;
@@ -380,6 +380,11 @@ final class SceneMesher {
                                 if (other.isSolidRender() || (liquid && !other.getFluidState().isEmpty())
                                         || (cube && other.getBlock() == state.getBlock())) continue;
                                 color = lit(color, next);
+                                // far off, a face in total darkness is a cave nobody sees: leaving it out covers more ground
+                                if (cube && !plants && level.dimensionType().hasSkyLight() && color >>> 24 == 0) {
+                                    bare.add(here);
+                                    continue;
+                                }
                             } else {
                                 AABB b = boxes.get(box);
                                 color = lit(color, pos);
