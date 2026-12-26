@@ -451,7 +451,8 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
     private double prevSun;
 
     private void fillUniforms(FrameContext ctx, ClientLevel level) {
-        viewProj.set(ctx.projection()).mul(new Matrix4f().set(ctx.modelView()));
+        // not ctx.projection(): that lacks bobbing, hurt tilt and jitter, which the terrain is drawn with
+        viewProj.set(cine.projection).mul(new Matrix4f().set(ctx.modelView()));
         uniforms.clear();
         // View bobbing moves the eye inside the matrix: find where the rays really start, or effects slide as you walk.
         var eye = new Matrix4f(viewProj).invert().transform(new org.joml.Vector4f(0, 0, 1, 0));
