@@ -82,6 +82,7 @@ final class GlassMenu {
         for (Config.Setting s : Config.SETTINGS) {
             if (s.key().equals("emergency")) continue; // has its own button
             JsonObject json = gson.toJsonTree(s).getAsJsonObject();
+            json.addProperty("def", Config.original(s.key()));
             json.addProperty("value", Config.chosen(s.key()));
             settings.add(json);
         }

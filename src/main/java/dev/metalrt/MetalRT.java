@@ -154,7 +154,12 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> cine.weather.restoreClock(server));
         var key = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.metalrt.emergency", InputConstants.KEY_F8, KeyMapping.Category.MISC));
+        var menuKey = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.metalrt.settings", InputConstants.KEY_O, KeyMapping.Category.MISC));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (menuKey.consumeClick()) {
+                if (mc.gui.screen() == null) mc.gui.setScreen(new SettingsScreen(null));
+            }
             while (key.consumeClick()) {
                 toggleEmergency();
                 if (mc.player != null) mc.player.sendSystemMessage(

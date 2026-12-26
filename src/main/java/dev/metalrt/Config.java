@@ -33,6 +33,8 @@ final class Config {
     /** 0 leaves everything as chosen, 1 is the cheapest automatic quality goes. */
     static float relief;
     private static String section;
+    /** The preset that suits this machine, chosen on first start. */
+    private static int suitedPreset = 2;
 
     private static void toggle(String key, String label, boolean def, String help) {
         add(key, label, 0, 1, def ? 1 : 0, "", null, help);
@@ -286,6 +288,13 @@ final class Config {
         return floor == null || v <= floor ? v : Math.round(v + (floor - v) * relief);
     }
 
+    /** What the setting is when the player has not touched it: what reset goes back to. */
+    static int original(String key) {
+        if (key.equals("preset")) return suitedPreset;
+        int def = SETTINGS.stream().filter(s -> s.key().equals(key)).findFirst().orElseThrow().def();
+        return PRESETS.get(VALUES.get("preset")).getOrDefault(key, def);
+    }
+
     static float pct(String key) {
         return get(key) / 100f;
     }
@@ -324,6 +333,7 @@ final class Config {
             preset = Native.deviceTier() + 1;
         } catch (UnsatisfiedLinkError e) {  // not Apple Silicon: nothing will be drawn anyway
         }
+        suitedPreset = preset;
         if (!Files.exists(file())) {
             VALUES.put("preset", preset);
             return;
