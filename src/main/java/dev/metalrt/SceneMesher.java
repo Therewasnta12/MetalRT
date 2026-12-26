@@ -202,7 +202,7 @@ final class SceneMesher {
             // whole columns stay: dropping by height emptied the scene for anyone flying
             meshes.keySet().removeIf(k -> Math.abs(SectionPos.x(k) - cx) > radius || Math.abs(SectionPos.z(k) - cz) > radius);
             bare.retainAll(meshes.keySet());
-            for (long k : bare) if (near(SectionPos.x(k), SectionPos.z(k))) stale.add(k);
+            for (long k : bare) if (near(SectionPos.x(k), SectionPos.z(k), PLANT_CHUNKS)) stale.add(k);
             dirty = true;
         }
         if (queue.isEmpty()) {
@@ -308,13 +308,15 @@ final class SceneMesher {
         return ((x | y | z) & ~15) == 0 ? states[y << 8 | z << 4 | x] : level.getBlockState(at);
     }
 
-    private boolean near(int sx, int sz) {
-        return Math.max(Math.abs(sx - SectionPos.x(centre)), Math.abs(sz - SectionPos.z(centre))) <= PLANT_CHUNKS;
+    private boolean near(int sx, int sz, int chunks) {
+        return Math.max(Math.abs(sx - SectionPos.x(centre)), Math.abs(sz - SectionPos.z(centre))) <= chunks;
     }
 
     private Mesh mesh(LevelChunkSection section, int bx, int by, int bz) {
         long start = System.nanoTime(), here = SectionPos.asLong(bx >> 4, by >> 4, bz >> 4);
-        boolean plants = near(bx >> 4, bz >> 4);
+        // a section that has its plants keeps them a little past the edge, or walking to and fro rebuilds it
+        boolean plants = near(bx >> 4, bz >> 4, PLANT_CHUNKS)
+                || meshes.containsKey(here) && !bare.contains(here) && near(bx >> 4, bz >> 4, PLANT_CHUNKS + 3);
         bare.remove(here);
         for (int i = 0; i < 4096; i++) states[i] = section.getBlockState(i & 15, i >> 8, i >> 4 & 15);
         int[] out = new int[256];
@@ -470,7 +472,7 @@ final class SceneMesher {
     }
 
     /** Water's roughness and F0 are constants, so their two bytes carry the surface's x and z slope: 127 is level. */
-    private static int sloped(int props, float[] c) {
+    static int sloped(int props, float[] c) {
         float x = c == null ? 0 : (c[1] + c[3] - c[0] - c[2]) / 2, z = c == null ? 0 : (c[2] + c[3] - c[0] - c[1]) / 2;
         // no steeper than 0.8, or the tagged normal in rt.metal stops reading as water
         float shrink = Math.min(1, 0.8f / Math.max((float) Math.hypot(x, z), 1e-3f));

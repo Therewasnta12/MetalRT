@@ -1316,7 +1316,10 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
 
     float3 n = at.n, v = at.v;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
-    if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 112));
+    if (water && n.y > 0.7) {  // waves, leaning with the surface where the water flows downhill
+        float3 lean = float3(n.x, 0, n.z);
+        n = normalize(waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 112)) + lean);
+    }
     if (cine.fall.x > 0 && at.n.y > 0.9 && at.rough < 0.3 && at.dist < 24 && aboveRoof(u, roof, at.p) > -0.2)
         n = normalize(n + float3(1, 0, 1) * rings(at.p.xz + u.p6.xy, u.p6.z, cine.fall.x * climate(cine, at.p - u.camOff.xyz).x).xzy * 0.5 * (1 - at.dist / 24));
     if (water && n.y > 0.7) {
@@ -1816,7 +1819,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         if (waves) {
             float fade = saturate(1 - dist / 224);
             float3 tilt = normalize(nearGeom.xyz);  // of flowing water; level water gives straight up
-            bool flows = tilt.y < 0.995;
+            bool flows = tilt.y < 0.999;
             float amp = flows ? 0 : u.p8.y * saturate(1 - dist / 128), planeY = ray_.y * dist, crash = 0;
             float t = max((planeY + 1.4 * amp) / ray_.y, 0.0), end = (planeY - 0.8 * amp) / ray_.y;
             float2 origin = u.camOff.xz + u.p6.xy;
