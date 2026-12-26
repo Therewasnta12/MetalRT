@@ -379,7 +379,8 @@ final class SceneMesher {
                             face(out, quads * Mesh.STRIDE, dir, x + x0, y + y0, z + z0, x + x1, y + y1, z + z1);
                             if (corners != null) slope(out, quads * Mesh.STRIDE, x, y, z, corners);
                             out[quads * Mesh.STRIDE + 12] = color;
-                            out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (look.leaves() ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0) | (light > 0 ? 128 : 0)) << 24);
+                            int material = water ? sloped(props, dir == Direction.UP ? corners : null) : props;
+                            out[quads * Mesh.STRIDE + 13] = material | (((water ? 1 : 0) | dir.ordinal() << 1 | (look.leaves() ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0) | (light > 0 ? 128 : 0)) << 24);
                             quads++;
                         }
                     if (light > 0 && quads > before) {  // only sources with a visible face
@@ -454,6 +455,14 @@ final class SceneMesher {
                     pz = Float.intBitsToFloat(out[at + i * 3 + 2]);
             if (py > y + 0.5f) out[at + i * 3 + 1] = Float.floatToRawIntBits(y + corners[(px > x + 0.5f ? 1 : 0) + (pz > z + 0.5f ? 2 : 0)]);
         }
+    }
+
+    /** Water's roughness and F0 are constants, so their two bytes carry the surface's x and z slope: 127 is level. */
+    private static int sloped(int props, float[] c) {
+        float x = c == null ? 0 : (c[1] + c[3] - c[0] - c[2]) / 2, z = c == null ? 0 : (c[2] + c[3] - c[0] - c[1]) / 2;
+        // no steeper than 0.8, or the tagged normal in rt.metal stops reading as water
+        float shrink = Math.min(1, 0.8f / Math.max((float) Math.hypot(x, z), 1e-3f));
+        return props & 0xFFFF0000 | 127 + Math.round(x * shrink * 127) | 127 + Math.round(z * shrink * 127) << 8;
     }
 
     /** Vanilla's light in front of a face goes in the colour's top byte. */

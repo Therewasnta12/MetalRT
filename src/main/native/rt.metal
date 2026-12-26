@@ -192,6 +192,12 @@ static Hit trace(Scene s, float3 o, float3 d, float maxT, uint mask) {
     h.glass = (flags & 32) != 0;
     h.ice = (flags & 64) != 0;
     h.listed = (flags & 128) != 0;
+    if (h.water) {  // the mesher stores the slope where other blocks have these two
+        float2 slope = (m.xy * 255 - 127) / 127;
+        h.rough = 0.03;
+        h.metal = 0.02;
+        if (h.face == 1) h.n = normalize(float3(-slope.x, 1, -slope.y));
+    }
     return h;
 }
 
@@ -1702,8 +1708,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         float4 gq = i < 4 ? corner[i] : geom.read(q);
         if (gq.w >= 0 && abs(gq.w - dist) < 0.01 * dist + 0.03) agree++;
         if (lean || gq.w < 0 || gq.y < 1.5 || length_squared(gq.xyz) > 6) continue;
-        float planeY = normalize(unproject(u, (float2(q) + 0.5) / half_, 0.5)).y * gq.w;
-        float t = planeY / ray_.y;
+        float3 hit = normalize(unproject(u, (float2(q) + 0.5) / half_, 0.5)) * gq.w, face = normalize(gq.xyz);
+        float t = dot(face, hit) / dot(face, ray_);
         if (t > 0 && (dist < 0 || t < dist - 0.05)) {
             dist = t;
             waterPx = true;
@@ -1803,13 +1809,15 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         if (u.p5.w > 0.5) near *= 1 - smoothstep(8.0, 40.0, dist);
         // the raster image already has vanilla lighting: modulate it instead of relighting
         // Real wave height: march the view ray into the heightfield that sits around the flat water plane
-        float height = 0, foam = 0, ringLight = 1;
+        float height = 0, foam = 0, ringLight = 1, streak = 0;
         float2 spotAt = 0;  // world position of the wave under this pixel
         float3 wn = float3(0, 1, 0);
         bool waves = !lean && waterPx && u.p5.w < 0.5 && (u.p8.y > 0 || fluids.info.x > 0) && ray_.y < -0.02;
         if (waves) {
             float fade = saturate(1 - dist / 224);
-            float amp = u.p8.y * saturate(1 - dist / 128), planeY = ray_.y * dist, crash = 0;
+            float3 tilt = normalize(nearGeom.xyz);  // of flowing water; level water gives straight up
+            bool flows = tilt.y < 0.995;
+            float amp = flows ? 0 : u.p8.y * saturate(1 - dist / 128), planeY = ray_.y * dist, crash = 0;
             float t = max((planeY + 1.4 * amp) / ray_.y, 0.0), end = (planeY - 0.8 * amp) / ray_.y;
             float2 origin = u.camOff.xz + u.p6.xy;
             float stepT = (end - t) / 12, above = 1.4 * amp;
@@ -1826,9 +1834,14 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float2 at_ = (ray_ * t).xz + origin;
             spotAt = at_;
             float2 wave = waveAt(field, u, (ray_ * t).xz);
-            height = wave.x * fade;
+            height = flows ? 0 : wave.x * fade;
             crash = wave.y;
             wn = waveNormal(field, u, (ray_ * t).xz, dist, max(u.p7.x, 0.4) * u.p8.y);
+            if (flows) {  // lean with the surface, and carry ripples downhill
+                wn = normalize(wn + float3(tilt.x, 0, tilt.z));
+                float2 run = normalize(tilt.xz) * u.p6.z * 4.5;
+                streak = (vnoise(at_, int2(1536, 1536), -run) - 0.5) * saturate(1 - dist / 64);
+            }
             // broken white water where swells collide, and flecks on tall crests
             // only close by: froth finer than a pixel is just static
             if (dist < 64 && crash > 0) {
@@ -1937,6 +1950,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 128), 0.75, 1.3);
             c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 128));  // troughs
             c += float3(0.02, 0.12, 0.13) * saturate(height * 3.5) * light_;
+            c *= 1 + streak * 0.35;
             c *= mix(1.0, ringLight, 0.35 + 0.65 * light_);  // rings show by their lit and shaded flanks
         }
         bool isWater = !lean && (waterPx || (tag > 1.5 && tag < 2.5));
