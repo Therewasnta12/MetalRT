@@ -1888,7 +1888,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         if (waterPx && u.p12.z > 0 && u.p5.w < 0.5 && !isSky(d)) {
             float under = max(length(unproject(u, uv, d)) - dist, 0.0);
             float3 left = exp(-float3(0.22, 0.055, 0.04) * under * u.p12.z);
-            float3 glow = float3(0.004, 0.030, 0.040) * (0.25 + 2 * luma(u.sunColor.rgb) * r.a);
+            // the water's own glow comes from the sky, so it goes down with the daylight
+            float3 glow = float3(0.004, 0.030, 0.040) * (0.3 * saturate(luma(u.skyLight.rgb)) + 2 * luma(u.sunColor.rgb) * r.a);
             c = toDisplay(toLinear(c) * left + glow * (1 - left));
         }
         if (!exact && u.p1.y > 0.5 && u.sunColor.w > 0.5) {
@@ -1961,7 +1962,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         }
         if (waves) {
             float light_ = saturate(dot(u.sunColor.rgb, float3(0.333))) * r.a;
-            c = mix(c, float3(0.92, 0.96, 1) * (0.35 + 0.65 * light_), foam);
+            c = mix(c, float3(0.92, 0.96, 1) * (0.35 * saturate(luma(u.skyLight.rgb + u.ambient.rgb) + 0.1) + 0.65 * light_), foam);
             // glitter of the sun or moon, at full resolution: fine ripples break it into separate spots
             float peak = max(max(u.sunColor.r, u.sunColor.g), u.sunColor.b);
             if (peak > 0.01 && u.sunColor.w > 0.5) {

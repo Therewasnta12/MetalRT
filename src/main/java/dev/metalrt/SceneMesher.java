@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import java.util.HashSet;
 import java.util.Set;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 
@@ -335,6 +336,7 @@ final class SceneMesher {
                     if (!cube && !liquid && boxes.isEmpty() && shape == null) continue;
                     int props = water ? look.waterProps() : look.props();
                     int count = cube || liquid ? 1 : boxes.size(), before = quads;
+                    float[] corners = liquid ? fluidCorners(fluid.getType(), x, y, z, pos) : null;
                     if (shape != null) {
                         Vec3 at = state.getOffset(pos);
                         float ox = x + (float) at.x, oy = y + (float) at.y, oz = z + (float) at.z;
@@ -364,9 +366,6 @@ final class SceneMesher {
                                 if (other.isSolidRender() || (liquid && !other.getFluidState().isEmpty())
                                         || (cube && other.getBlock() == state.getBlock())) continue;
                                 color = lit(color, next);
-                                next.setWithOffset(pos, Direction.UP);
-                                if (liquid && !stateAt(x, y + 1, z, next).getFluidState().getType().isSame(fluid.getType()))
-                                    y1 = fluid.getOwnHeight();
                             } else {
                                 AABB b = boxes.get(box);
                                 color = lit(color, pos);
@@ -379,6 +378,7 @@ final class SceneMesher {
                             }
                             if ((quads + 1) * Mesh.STRIDE > out.length) out = Arrays.copyOf(out, out.length * 2);
                             face(out, quads * Mesh.STRIDE, dir, x + x0, y + y0, z + z0, x + x1, y + y1, z + z1);
+                            if (corners != null) slope(out, quads * Mesh.STRIDE, x, y, z, corners);
                             out[quads * Mesh.STRIDE + 12] = color;
                             out[quads * Mesh.STRIDE + 13] = props | (((water ? 1 : 0) | dir.ordinal() << 1 | (look.leaves() ? 16 : 0) | (glass ? 32 : 0) | (ice ? 64 : 0) | (light > 0 ? 128 : 0)) << 24);
                             quads++;
@@ -406,6 +406,55 @@ final class SceneMesher {
         }
         Native.timed("cpu.mesher.section", start);
         return Mesh.of(out, quads, lamps, ++versions[0]);
+    }
+
+    /** The surface height at each corner of a fluid block, as vanilla draws it: index x + 2z. */
+    private float[] fluidCorners(Fluid type, int x, int y, int z, BlockPos pos) {
+        BlockPos.MutableBlockPos at = new BlockPos.MutableBlockPos();
+        float self = height(type, x, y, z, pos, at);
+        float[] out = new float[4];
+        for (int i = 0; i < 4; i++) {
+            int dx = (i & 1) * 2 - 1, dz = (i >> 1) * 2 - 1;
+            float a = height(type, x + dx, y, z, pos, at), b = height(type, x, y, z + dz, pos, at);
+            if (self >= 1 || a >= 1 || b >= 1) {
+                out[i] = 1;
+                continue;
+            }
+            float sum = 0, weight = 0;
+            float d = a > 0 || b > 0 ? height(type, x + dx, y, z + dz, pos, at) : -1;
+            if (d >= 1) {
+                out[i] = 1;
+                continue;
+            }
+            for (float h : new float[] { self, a, b, d }) {
+                if (h < 0) continue; // solid blocks do not pull the surface down
+                float w = h >= 0.8f ? 10 : 1; // a nearly full neighbour dominates, or lakes would dent at the shore
+                sum += h * w;
+                weight += w;
+            }
+            out[i] = sum / weight;
+        }
+        return out;
+    }
+
+    /** 1 for a column of the fluid, its own height, 0 for an opening, -1 for a solid block. */
+    private float height(Fluid type, int x, int y, int z, BlockPos pos, BlockPos.MutableBlockPos at) {
+        at.set((pos.getX() & ~15) + x, (pos.getY() & ~15) + y, (pos.getZ() & ~15) + z);
+        BlockState state = stateAt(x, y, z, at);
+        FluidState fluid = state.getFluidState();
+        if (!fluid.getType().isSame(type)) return state.isSolid() ? -1 : 0;
+        float own = fluid.getOwnHeight();
+        at.move(Direction.UP);
+        return stateAt(x, y + 1, z, at).getFluidState().getType().isSame(type) ? 1 : own;
+    }
+
+    /** Lowers the top corners of a fluid face, so flowing water and lava run downhill instead of in steps. */
+    private static void slope(int[] out, int at, int x, int y, int z, float[] corners) {
+        for (int i = 0; i < 4; i++) {
+            float px = Float.intBitsToFloat(out[at + i * 3]), py = Float.intBitsToFloat(out[at + i * 3 + 1]),
+                    pz = Float.intBitsToFloat(out[at + i * 3 + 2]);
+            if (py > y + 0.5f) out[at + i * 3 + 1] = Float.floatToRawIntBits(y + corners[(px > x + 0.5f ? 1 : 0) + (pz > z + 0.5f ? 2 : 0)]);
+        }
     }
 
     /** Vanilla's light in front of a face goes in the colour's top byte. */
