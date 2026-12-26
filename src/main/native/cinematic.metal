@@ -424,7 +424,7 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
     } else {
         // a middle layer of small puffs, between the big clouds and the ice clouds
         if (k.cloud.x > 0.5 && d.y > 0.02 && k.cam.y < 700) {
-            float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * (800 - k.cam.y) + k.wind.xy) / 8192;
+            float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * (800 - k.cam.y) + k.wind.xy * 4) / 8192;  // high up, it takes more wind to be seen moving
             float where = noise.sample(tiled, float3(q * 3, 0.6), level(0)).r, puff = noise.sample(tiled, float3(q.x * 14, 0.4, q.y * 18), level(0)).r;
             float fine = noise.sample(tiled, float3(q.x * 40, 0.15, q.y * 40), level(0)).g;
             float a = smoothstep(0.55, 0.95, puff * 0.75 + fine * 0.35 + (where - 0.5) * 0.9 + (k.cloud.y - 0.5) * 0.3) * smoothstep(0.03, 0.22, d.y) * 0.6;
@@ -433,7 +433,7 @@ kernel void skyKernel(constant Cine& k [[buffer(8)]], texture2d<float, access::w
         }
         // high thin ice clouds, far above the others
         if (k.cloud.x > 0.5 && d.y > 0.02) {
-            float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * 1500 + k.wind.xy * 2) / 8192;
+            float2 q = (float2(k.cam.x, k.cam.z) + d.xz / d.y * 1500 + k.wind.xy * 8) / 8192;
             float bend = noise.sample(tiled, float3(q * 1.0, 0.9), level(0)).r;
             float veil = noise.sample(tiled, float3(q.x + bend * 0.15, 0.2, q.y * 3 + bend * 0.3), level(0)).r * 0.65
                        + noise.sample(tiled, float3(q.x * 2 + bend * 0.3, 0.7, q.y * 9 + bend), level(0)).r * 0.35;

@@ -89,8 +89,8 @@ public final class Weather {
         if (Config.on("cloudAnim")) {
             // clouds keep moving in still air: the wind up there never quite stops
             float up = Config.pct("cloudSpeed");
-            driftX = (driftX + (Math.cos(angle) * 6 + windX * 3) * up * dt + 8192) % 8192;
-            driftZ = (driftZ + (Math.sin(angle) * 6 + windZ * 3) * up * dt + 8192) % 8192;
+            driftX = (driftX + (Math.cos(angle) * 1.5 + windX) * up * dt + 8192) % 8192;
+            driftZ = (driftZ + (Math.sin(angle) * 1.5 + windZ) * up * dt + 8192) % 8192;
             rise = (rise + 0.75 * up * dt) % 128;
         }
         ground(level, eye, Math.max(0, sunUp) * (1 - 0.8f * dull), dt);
