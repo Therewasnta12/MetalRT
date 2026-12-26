@@ -17,3 +17,6 @@
 - i messaed up emergency mode, gotta fix that when i feel like it
 - when MetalRTS isnt being used make it say "MetalRTS is reciving some coffee", "MetalRTS is begging pebbles to fix Metalrender", "MetalRTS is chilling", "MetalRTS got struck by lighting", "metalRTS died to a kernal panic", etc  
 - on boot everytime, ask the player if they want to play n adaptive settings mode or manual, manual permits the user to control all settings, adaptive looks at CPU, GPU, and RAM usage and stress to adaptivly change settings to insure perofrmace, these are primary settings that should not be turned off unless the user's mac is avbout to explode, primary settings: Water phyics, realisitic weather, water impacts, realisic sky, and realisic clouds, 
+- effects changing takea a long time on low and med preset quailty
+- light that is covered with a block entity or a block that can be seen though isnt passing light though
+- lighting effects on blocks takes a long time to update
