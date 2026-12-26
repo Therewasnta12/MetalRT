@@ -202,7 +202,10 @@ final class SceneMesher {
             // whole columns stay: dropping by height emptied the scene for anyone flying
             meshes.keySet().removeIf(k -> Math.abs(SectionPos.x(k) - cx) > radius || Math.abs(SectionPos.z(k) - cz) > radius);
             bare.retainAll(meshes.keySet());
-            for (long k : bare) if (near(SectionPos.x(k), SectionPos.z(k), PLANT_CHUNKS)) stale.add(k);
+            // ahead of everything else waiting, nearest first: these are the grass at the player's feet
+            bare.stream().filter(k -> near(SectionPos.x(k), SectionPos.z(k), PLANT_CHUNKS))
+                    .sorted(Comparator.comparingInt((Long k) -> -(sq(SectionPos.x(k) - cx) + sq(SectionPos.y(k) - cy) + sq(SectionPos.z(k) - cz))))
+                    .forEach(k -> stale.addAndMoveToFirst(k));
             dirty = true;
         }
         if (queue.isEmpty()) {
