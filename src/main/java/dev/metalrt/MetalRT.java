@@ -436,7 +436,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         Native.timed("cpu.entities", start);
         Fluids.send(mesher.originX, mesher.originY, mesher.originZ);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
-                uniforms.position(), cine.buffer, 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
+                uniforms.position(), cine.buffer, rayDivisor(), 1024 << Config.get("shadowRes"),
                 Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("reflDenoise"),
                 Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader,
                 new int[] {0, 2, 1}[Config.get("sunRes")]);
@@ -445,6 +445,13 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         rendered = true;
         call(encoder, "invalidateBindings");
         if (error != null) fail(error);
+    }
+
+    /** Ray cost grows with the window: past about 1440p a step coarser keeps it in hand. */
+    private static int rayDivisor() {
+        int divisor = 1 << Config.get("renderScale");
+        var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        return Config.on("autoScale") && (long) target.width * target.height > 3_800_000 ? divisor * 2 : divisor;
     }
 
     private ClientLevel prevLevel;

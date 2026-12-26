@@ -60,6 +60,7 @@ final class Config {
                 "Custom", "Low", "Medium", "High", "Ultra");
         toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
         slider("targetFps", "Frame rate to hold", 30, 120, 60, " fps", "Used by Automatic quality.");
+        toggle("autoScale", "Lower ray resolution in large windows", true, "Above about 1440p, trace one step coarser. Softer effects, much faster fullscreen.");
         choice("renderScale", "Ray resolution", 2, "Quarter is about 3x faster than Half; reflections are softer.", "Full", "Half", "Quarter");
         slider("distance", "Ray tracing distance", 2, 100, 3, " chunks", "Limited by your render distance. High values cost a lot of memory and speed.");
         choice("farRt", "Far terrain ray tracing", 0, "Ray trace MetalRender's far terrain too. Costs memory and speed.",

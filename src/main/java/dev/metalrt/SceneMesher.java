@@ -221,7 +221,8 @@ final class SceneMesher {
             long k = stale.removeFirstLong();
             if (meshes.containsKey(k)) scan(SectionPos.x(k), SectionPos.y(k), SectionPos.z(k));
         }
-        long end = System.nanoTime() + FIRST_PASS_NANOS;
+        // a world that is mostly missing is worth a little frame rate: fill it twice as fast
+        long end = System.nanoTime() + (unseen > 512 ? 2 : 1) * FIRST_PASS_NANOS;
         for (int i = 0, meshed = 0; i < (unseen > 0 ? 2048 : 64) && !queue.isEmpty(); i++) {
             if (unseen > 0 ? System.nanoTime() > end : meshed >= BUDGET) break;
             int[] s = queue.poll();
