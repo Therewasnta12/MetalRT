@@ -381,7 +381,7 @@ final class SceneMesher {
                                         || (cube && other.getBlock() == state.getBlock())) continue;
                                 color = lit(color, next);
                                 // far off, a face in total darkness is a cave nobody sees: leaving it out covers more ground
-                                if (cube && !plants && level.dimensionType().hasSkyLight() && color >>> 24 == 0) {
+                                if (cube && !plants && level.dimensionType().hasSkyLight() && color >>> 24 == 0 && other.getFluidState().isEmpty()) {
                                     bare.add(here);
                                     continue;
                                 }
