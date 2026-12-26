@@ -7,13 +7,17 @@ import net.minecraft.client.model.Model;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.client.resources.model.geometry.ItemQuads;
 import net.minecraft.world.entity.Entity;
+import org.joml.Vector3f;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Records the posed model triangles of nearby entities by running their renderers into a fake collector. */
@@ -42,6 +46,8 @@ final class EntityShadows {
     };
     private final SubmitNodeCollector collector = proxy(SubmitNodeCollector.class, (self, method, args) -> {
         if (method.isDefault()) return InvocationHandler.invokeDefault(self, method, args);
+        if (method.getName().equals("submitItem"))  // dropped and held items, frames
+            for (Object a : args) if (a instanceof ItemQuads item) quads((PoseStack) args[0], item.all());
         if (method.getName().equals("order")) return self;
         if (method.getName().equals("submitModel")) capture(args[0], args[1], (PoseStack) args[2]);
         return null;
@@ -59,6 +65,20 @@ final class EntityShadows {
         Model<? super S> m = (Model<? super S>) model;
         m.setupAnim((S) state);
         m.renderToBuffer(pose, sink, 0, 0, -1);
+    }
+
+    private void quads(PoseStack pose, List<BakedQuad> quads) {
+        Vector3f at = new Vector3f();
+        for (BakedQuad q : quads) {
+            float[] c = Cutout.of(q);
+            for (int i = 0; i < c.length; i += 12) {
+                if (vertices.remaining() < 48) return;
+                for (int k = 0; k < 12; k += 3) {
+                    pose.last().pose().transformPosition(c[i + k], c[i + k + 1], c[i + k + 2], at);
+                    vertices.putFloat(at.x).putFloat(at.y).putFloat(at.z);
+                }
+            }
+        }
     }
 
     /** Writes where this entity's vertices were last frame (NaN if unknown) and keeps this frame's for the next. */

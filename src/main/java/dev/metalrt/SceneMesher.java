@@ -140,6 +140,7 @@ final class SceneMesher {
             sent.clear();
             stale.clear();
             looks.clear();
+            Cutout.clear(); // a resource reload brings new models
             lamps.clear();
             Native.setScene(vertices, data, 0, table, 0);
         }
