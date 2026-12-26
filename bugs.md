@@ -7,6 +7,8 @@
 - Shading on stairs loves to break
 - Leaves ar every broken and makes the logs benath the leaves look terriable
 - Water effect dont show well when a leaf or leaves are in the way
-- - Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole
+- Lighting effects arent going through Holes in fences, trapdoors, door, etc, it has no shadow and no light coming though the hole
 - Metalredner 0.20 MS MetalRT 30ms
 - Water in the night is like the morning for some reason
+- Water caustics show even when the water aint that deep
+- 
