@@ -961,24 +961,34 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         float index = float(uint(u.camOff.w) % 4096 * uint(stride) + uint(i));
         float3 rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909)));
         Hit h = tracePastPlants(s, o, rd, 32);
+        float through = 1;
         if (h.hit && h.leaves && dot(h.n, rd) > 0) {  // started inside the leaf block next door, like a log in a canopy
+            through = 0.5;  // the leaves skipped here still hide half of what is behind them
             float past = h.t + 0.002;
             h = tracePastPlants(s, o + rd * past, rd, 32 - past);
             h.t += past;
         }
-        if (h.hit) ao += saturate(1 - h.t / u.p0.z);
+        ao += max(h.hit ? saturate(1 - h.t / u.p0.z) : 0.0, 1 - through);
         if (bounces == 0) continue;
         if (!h.hit) {
-            gi += sky(u, cine, skyMap, rd);
+            gi += sky(u, cine, skyMap, rd) * through;
             continue;
         }
         weathered(cine, o + rd * h.t - u.camOff.xyz, h);
         float3 hp = o + rd * h.t, got = leaving(b, hp, h, arrivingAt(b, hp, h, refresh, seed));
-        gi += got * min(1.0, 3 / max(max3(got.x, got.y, got.z), 1e-4));  // a tiny bright source must not leave fireflies
+        gi += got * through * min(1.0, 3 / max(max3(got.x, got.y, got.z), 1e-4));  // a tiny bright source must not leave fireflies
     }
     gi /= samples;
     ao = 1 - ao / samples * u.p0.w;
     if ((foliage || distant) && bounces > 0) gi = sky(u, cine, skyMap, n);  // what open ground gets, so plants don't look darker
+    if (foliage && !distant && bounces > 0) {  // but in or under a canopy most of the sky is hidden
+        Hit above = tracePastPlants(s, p + float3(0, 0.05, 0), float3(0, 1, 0), 12);
+        if (above.hit && above.leaves) {
+            float open = mix(0.45, 1.0, saturate(above.t / 12));
+            gi *= open;
+            ao *= open;
+        }
+    }
 
     float sun = 1;
     int mode = int(u.p1.y);
