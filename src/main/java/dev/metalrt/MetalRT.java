@@ -144,7 +144,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
                     : String.format(java.util.Locale.ROOT, "%.1f ms GPU", Native.gpuMillis())));
             if (!isActive()) return;
             lines.addToGroup(group, "Metal 4 ray tracing, "
-                    + new String[] { "full", "half", "quarter" }[Config.get("renderScale")] + " resolution");
+                    + "1/" + rayDivisor() + " ray resolution");
             if (Config.on("frameGen")) lines.addToGroup(group, "Frame interpolation: "
                     + String.format(java.util.Locale.ROOT, "%.1f ms", Native.interpMillis()));
             lines.addToGroup(group, mesher.sections + " sections, " + mesher.quads() + " quads, "
@@ -449,9 +449,10 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     /** Ray cost grows with the window: past about 1440p a step coarser keeps it in hand. */
     private static int rayDivisor() {
-        int divisor = 1 << Config.get("renderScale");
+        int scale = Config.get("renderScale");
         var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-        return Config.on("autoScale") && (long) target.width * target.height > 3_800_000 ? divisor * 2 : divisor;
+        boolean large = Config.on("autoScale") && (long) target.width * target.height > 3_800_000;
+        return large ? new int[] {2, 3, 6}[scale] : 1 << scale;
     }
 
     private ClientLevel prevLevel;

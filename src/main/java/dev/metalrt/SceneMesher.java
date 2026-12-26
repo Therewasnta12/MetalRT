@@ -222,7 +222,7 @@ final class SceneMesher {
             if (meshes.containsKey(k)) scan(SectionPos.x(k), SectionPos.y(k), SectionPos.z(k));
         }
         // a world that is mostly missing is worth a little frame rate: fill it twice as fast
-        long end = System.nanoTime() + (unseen > 512 ? 2 : 1) * FIRST_PASS_NANOS;
+        long end = System.nanoTime() + (unseen > Math.max(512, meshes.size() / 4) ? 2 : 1) * FIRST_PASS_NANOS;
         for (int i = 0, meshed = 0; i < (unseen > 0 ? 2048 : 64) && !queue.isEmpty(); i++) {
             if (unseen > 0 ? System.nanoTime() > end : meshed >= BUDGET) break;
             int[] s = queue.poll();
@@ -455,6 +455,8 @@ final class SceneMesher {
     /** 1 for a column of the fluid, its own height, 0 for an opening, -1 for a solid block. */
     private float height(Fluid type, int x, int y, int z, BlockPos pos, BlockPos.MutableBlockPos at) {
         at.set((pos.getX() & ~15) + x, (pos.getY() & ~15) + y, (pos.getZ() & ~15) + z);
+        // an unloaded column reads as air and would tilt the water at the border: leave it out, like a wall
+        if (((x | z) & ~15) != 0 && !level.getChunkSource().hasChunk(at.getX() >> 4, at.getZ() >> 4)) return -1;
         BlockState state = stateAt(x, y, z, at);
         FluidState fluid = state.getFluidState();
         if (!fluid.getType().isSame(type)) return state.isSolid() ? -1 : 0;
