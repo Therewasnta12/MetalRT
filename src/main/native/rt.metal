@@ -1896,7 +1896,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             c += mix(m.rgb * 0.9, albedo, saturate(dot(c, float3(0.333)) * 3)) * r.rgb * l.a * saturate(1 - c);
         }
         float3 base = c;
-        if (!exact) c *= l.a;
+        bool glowing = isLava(nearGeom, nearMat);  // lava lights itself: no occlusion or sun shadow on it
+        if (!exact && !glowing) c *= l.a;
         if (waterPx) c = toDisplay(toLinear(c) * hue);
         // water swallows red first: deep floors turn blue-green, shallows stay clear
         if (waterPx && u.p12.z > 0 && u.p5.w < 0.5 && !isSky(d)) {
@@ -1906,14 +1907,17 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float3 glow = float3(0.004, 0.030, 0.040) * (0.3 * saturate(luma(u.skyLight.rgb)) + 2 * luma(u.sunColor.rgb) * r.a);
             c = toDisplay(toLinear(c) * left + glow * (1 - left));
         }
-        if (!exact && u.p1.y > 0.5 && u.sunColor.w > 0.5) {
+        if (!exact && !glowing && u.p1.y > 0.5 && u.sunColor.w > 0.5) {
             // p1.w is the direct light's share of the picture at full sun; dimmer lights take less of it
             float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));
             // that share carries the light's colour (at unchanged luminance) and is lost in shadow
             float3 chroma = u.sunColor.rgb / max(luma(u.sunColor.rgb), 1e-3);
             // no tint where nothing says the sun arrives: shadows off, or a light source (tag 4)
             float tinted = u.p1.y > 0.5 && dot(nearGeom.xyz, nearGeom.xyz) < 12 ? 1 : 0;
-            c *= 1 - strength * (1 - r.a * mix(float3(1), chroma, tinted));
+            // walls the sun only grazes go dark gradually, not all at once when it passes behind them
+            float3 wall = normalize(nearGeom.xyz);
+            float facing = tinted > 0 && abs(wall.y) < 0.5 ? saturate(1.5 * dot(wall, u.sunDir.xyz)) : 1;
+            c *= 1 - strength * (1 - r.a * facing * mix(float3(1), chroma, tinted));
         }
         if (!exact) c += base * l.rgb * u.p1.x * saturate(1 - base);  // only into the headroom, so it can't clip
         float brightest = max3(r.r, r.g, r.b);
