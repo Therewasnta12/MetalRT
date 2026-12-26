@@ -46,7 +46,6 @@ final class SceneMesher {
     private static final long FIRST_PASS_NANOS = 6_000_000; // per tick while there are sections never meshed
     private static final int UPLOAD_EVERY = 5; // ticks
     private static final int FAR_UPLOAD_EVERY = 60; // far tiles trickle in, and every upload resends the materials
-    private static final int MAX_QUADS = 3_000_000; // about 500 MB with the acceleration structures
     // shortcut: every upload resends the materials (8 bytes a quad), so big scenes upload less often
 
     /**
@@ -482,9 +481,11 @@ final class SceneMesher {
         for (var e : meshes.entrySet()) if (e.getValue().quads() > 0) sorted.add(e);
         // by ground distance: reach and the fade are measured that way
         sorted.sort(Comparator.comparingInt(e -> sq(SectionPos.x(e.getKey()) - cx) + sq(SectionPos.z(e.getKey()) - cz)));
+        // about 500 MB with the acceleration structures; past 16 chunks the player has asked for more, about 850 MB
+        int limit = Config.get("distance") > 16 ? 5_000_000 : 3_000_000;
         int total = 0, used = 0;
         for (var e : sorted) {
-            if (total + e.getValue().quads() > MAX_QUADS) break;
+            if (total + e.getValue().quads() > limit) break;
             total += e.getValue().quads();
             used++;
         }
@@ -493,7 +494,7 @@ final class SceneMesher {
         int farQuads = 0, farUsed = 0;
         for (var e : distant) {
             int q = e.getValue().mesh().quads();
-            if (total + farQuads + q > MAX_QUADS) break;
+            if (total + farQuads + q > limit) break;
             farQuads += q;
             farUsed++;
         }
