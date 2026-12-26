@@ -6,10 +6,17 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.LightLayer;
-import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import java.util.HashSet;
+import java.util.Set;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
@@ -86,7 +93,7 @@ final class SceneMesher {
 
     /** What a block state is made of. The same for every block of that state, and slow to find out from its name. */
     private record Look(String name, boolean glass, boolean ice, boolean leaves, boolean cube, int light, int color,
-            int props, int waterProps) {
+            int props, int waterProps, boolean plant, float[] shape, int[] faces) {
         static Look of(ClientLevel level, BlockState state, BlockPos pos) {
             String name = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
             int light = state.getLightEmission();
@@ -94,10 +101,47 @@ final class SceneMesher {
             boolean glass = name.contains("glass"), leaves = state.getBlock() instanceof LeavesBlock;
             // see-through ice: packed and blue ice are solid and need no flag
             boolean ice = name.equals("ice") || name.equals("frosted_ice");
+            Block block = state.getBlock();
+            // their outline is a filled box; the model has the gaps light goes through
+            boolean plant = (block instanceof VegetationBlock || block instanceof SugarCaneBlock)
+                    && state.getFluidState().isEmpty() && light == 0 && state.getCollisionShape(level, pos).isEmpty();
+            boolean modelled = plant || block instanceof FenceBlock || block instanceof FenceGateBlock
+                    || block instanceof DoorBlock || block instanceof TrapDoorBlock
+                    || block instanceof IronBarsBlock && !glass;
+            List<float[]> shape = new ArrayList<>(); // corners, and the face each rectangle belongs to
+            List<Integer> faces = new ArrayList<>();
+            if (modelled) model(state, block instanceof VegetationBlock && (name.contains("grass") || name.contains("fern")) ? 4 : 2,
+                    plant, shape, faces);
+            float[] corners = new float[shape.size() * 12];
+            for (int i = 0; i < shape.size(); i++) System.arraycopy(shape.get(i), 0, corners, i * 12, 12);
             return new Look(name, glass, ice, leaves,
                     state.isSolidRender() || leaves || ice || (glass && !name.contains("pane")), light,
                     Materials.color(name, state.getMapColor(level, pos).col, light),
-                    Materials.props(name, false, light), Materials.props(name, true, light));
+                    Materials.props(name, false, light), Materials.props(name, true, light), plant,
+                    modelled ? corners : null, faces.stream().mapToInt(Integer::intValue).toArray());
+        }
+
+        /** Cut-out rectangles of the baked model. both: front and back of a flat plant are one surface to a ray. */
+        private static void model(BlockState state, int step, boolean both, List<float[]> out, List<Integer> faces) {
+            List<BlockStateModelPart> parts = new ArrayList<>();
+            Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state)
+                    .collectParts(RandomSource.create(42), parts);
+            Set<Long> seen = new HashSet<>();
+            for (BlockStateModelPart part : parts)
+                for (int side = -1; side < 6; side++)
+                    for (BakedQuad q : part.getQuads(side < 0 ? null : DIRECTIONS[side])) {
+                        float[] c = Cutout.of(q, step);
+                        for (int i = 0; i < c.length; i += 12) {
+                            float[] r = Arrays.copyOfRange(c, i, i + 12);
+                            long key = 0; // order-free: the same four corners
+                            for (int k = 0; k < 12; k += 3)
+                                key += Long.hashCode(Math.round(r[k] * 64) * 73856093L ^ Math.round(r[k + 1] * 64) * 19349663L
+                                        ^ Math.round(r[k + 2] * 64) * 83492791L) * 0x9E3779B97F4A7C15L;
+                            if (both && !seen.add(key)) continue;
+                            out.add(r);
+                            faces.add(q.direction().ordinal());
+                        }
+                    }
         }
     }
 
@@ -284,12 +328,31 @@ final class SceneMesher {
                     boolean liquid = open && !fluid.isEmpty();
                     boolean water = liquid && light == 0;
                     // shaped blocks (slabs, stairs, fences, doors, panes...) use their outline
-                    List<AABB> boxes = cube || liquid ? List.of()
+                    float[] shape = look.shape();
+                    List<AABB> boxes = cube || liquid || shape != null ? List.of()
                             : !open ? state.getShape(level, pos).toAabbs()
                             : light > 0 ? List.of(new AABB(0.35, 0.35, 0.35, 0.65, 0.65, 0.65)) : List.of();
-                    if (!cube && !liquid && boxes.isEmpty()) continue;
+                    if (!cube && !liquid && boxes.isEmpty() && shape == null) continue;
                     int props = water ? look.waterProps() : look.props();
                     int count = cube || liquid ? 1 : boxes.size(), before = quads;
+                    if (shape != null) {
+                        Vec3 at = state.getOffset(pos);
+                        float ox = x + (float) at.x, oy = y + (float) at.y, oz = z + (float) at.z;
+                        color = lit(color, pos);
+                        for (int r = 0; r < look.faces().length; r++) {
+                            if ((quads + 1) * Mesh.STRIDE > out.length) out = Arrays.copyOf(out, out.length * 2);
+                            int to = quads * Mesh.STRIDE;
+                            for (int k = 0; k < 12; k += 3) {
+                                out[to + k] = Float.floatToRawIntBits(shape[r * 12 + k] + ox);
+                                out[to + k + 1] = Float.floatToRawIntBits(shape[r * 12 + k + 1] + oy);
+                                out[to + k + 2] = Float.floatToRawIntBits(shape[r * 12 + k + 2] + oz);
+                            }
+                            out[to + 12] = color;
+                            // plants are lit like leaves: evenly, their crossed planes have no useful normal
+                            out[to + 13] = props | (look.faces()[r] << 1 | (look.plant() ? 16 : 0)) << 24;
+                            quads++;
+                        }
+                    }
                     for (int box = 0; box < count; box++)
                         for (Direction dir : DIRECTIONS) {
                             float x0 = 0, y0 = 0, z0 = 0, x1 = 1, y1 = 1, z1 = 1;

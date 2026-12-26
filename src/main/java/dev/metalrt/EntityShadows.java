@@ -70,7 +70,7 @@ final class EntityShadows {
     private void quads(PoseStack pose, List<BakedQuad> quads) {
         Vector3f at = new Vector3f();
         for (BakedQuad q : quads) {
-            float[] c = Cutout.of(q);
+            float[] c = Cutout.of(q, 1);
             for (int i = 0; i < c.length; i += 12) {
                 if (vertices.remaining() < 48) return;
                 for (int k = 0; k < 12; k += 3) {

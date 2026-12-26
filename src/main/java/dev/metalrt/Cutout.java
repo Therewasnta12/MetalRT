@@ -17,16 +17,16 @@ final class Cutout {
 
     private static final Map<BakedQuad, float[]> CACHE = new IdentityHashMap<>(); // client thread only
 
-    /** Twelve floats per rectangle: four corners in the model's own space. */
-    static float[] of(BakedQuad quad) {
-        return CACHE.computeIfAbsent(quad, Cutout::cut);
+    /** Twelve floats per rectangle: four corners in the model's own space. step: texels per cell tested. */
+    static float[] of(BakedQuad quad, int step) {
+        return CACHE.computeIfAbsent(quad, q -> cut(q, step));
     }
 
     static void clear() {
         CACHE.clear();
     }
 
-    private static float[] cut(BakedQuad q) {
+    private static float[] cut(BakedQuad q, int step) {
         TextureAtlasSprite sprite = q.materialInfo().sprite();
         SpriteContents image = sprite.contents();
         float[][] p = new float[4][], t = new float[4][]; // position, and texel within the sprite
@@ -46,23 +46,25 @@ final class Cutout {
         int y0 = Math.max((int) Math.floor(top + 0.01f), 0), y1 = Math.min((int) Math.ceil(bottom - 0.01f), image.height());
         List<int[]> rects = new ArrayList<>(); // x, y, x end, y end
         boolean holes = false;
-        for (int y = y0; y < y1; y++)
+        for (int y = y0; y < y1; y += step)
             for (int x = x0; x < x1; ) {
-                if (image.isTransparent(0, x, y)) {
+                if (!opaque(image, x, y, step, x1, y1)) {
                     holes = true;
-                    x++;
+                    x += step;
                     continue;
                 }
-                int end = x + 1;
-                while (end < x1 && !image.isTransparent(0, end, y)) end++;
+                int end = x + step;
+                while (end < x1 && opaque(image, end, y, step, x1, y1)) end += step;
+                end = Math.min(end, x1);
+                int low = Math.min(y + step, y1);
                 boolean grown = false;
                 for (int[] r : rects)
                     if (r[0] == x && r[2] == end && r[3] == y) {
-                        r[3]++;
+                        r[3] = low;
                         grown = true;
                         break;
                     }
-                if (!grown) rects.add(new int[] { x, y, end, y + 1 });
+                if (!grown) rects.add(new int[] { x, y, end, low });
                 x = end;
             }
         // corner 0 and its two neighbours span the face, in space and on the texture alike
@@ -84,5 +86,13 @@ final class Cutout {
             }
         }
         return out;
+    }
+
+    /** A cell casts if at least a quarter of it is painted, so thin stems survive. */
+    private static boolean opaque(SpriteContents image, int x, int y, int step, int x1, int y1) {
+        int painted = 0, all = 0;
+        for (int v = y; v < Math.min(y + step, y1); v++)
+            for (int u = x; u < Math.min(x + step, x1); u++, all++) if (!image.isTransparent(0, u, v)) painted++;
+        return painted * 4 >= all;
     }
 }
