@@ -799,6 +799,12 @@ static Surface surfaceAt(constant Uniforms& u, Scene s, constant Cine& k, textur
     // water and ice don't write depth, so this ray also finds a surface in front of what the depth buffer saw
     bool seeWater = u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5;
     Hit surf = trace(s, u.camOff.xyz, v, dist + slack, seeWater ? SOLID | WATER : SOLID);
+    // the raster drew past this block: a hole in leaves, a fence or a trapdoor. Look through it too.
+    for (int i = 0; i < 4 && surf.hit && !surf.water && !surf.ice && !(surf.emit > 0 && lavaColor(surf.albedo)) && surf.t < dist - slack; i++) {
+        float past = surf.t + 0.002;
+        surf = trace(s, u.camOff.xyz + v * past, v, max(dist + slack - past, 0.002), seeWater ? SOLID | WATER : SOLID);
+        surf.t += past;
+    }
     if (surf.hit && (surf.water || surf.ice || (surf.emit > 0 && lavaColor(surf.albedo))) && surf.t < dist - 0.05) {
         dist = surf.t;
         p = u.camOff.xyz + v * dist;
