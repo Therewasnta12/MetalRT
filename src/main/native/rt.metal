@@ -761,12 +761,13 @@ struct Surface {
 // true for sky, and past the distance where the composite has faded every effect out
 static bool skipPixel(constant Uniforms& u, Scene s, float2 uv, float d) {
     if (isSky(d)) return true;
-    if (length(unproject(u, uv, d)) <= 0.95 * u.p4.w) return false;
+    // ground distance: height alone must not switch the effects off
+    if (length(unproject(u, uv, d).xz) <= 0.95 * u.p4.w) return false;
     // water writes no depth: the floor being out of range says nothing about the surface above it
     float3 look = normalize(unproject(u, uv, d));
     Hit top = {};
     if (u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5 && look.y < 0)
-        top = trace(s, u.camOff.xyz, look, 0.95 * u.p4.w, SOLID | WATER);
+        top = trace(s, u.camOff.xyz, look, 0.95 * u.p4.w / max(length(look.xz), 0.1), SOLID | WATER);
     return !(top.hit && top.water);
 }
 
@@ -1763,13 +1764,13 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
     r.a *= cloudy;
     // how the sky's light differs in hue from noon's, which is what the raster image was lit with
     float3 hue = 1;
-    if (air && k.sky.x > 0.5 && k.film.w > 0.5 && (!lean || dist > 0.65 * u.p4.w)) {  // closer by only water uses it
+    if (air && k.sky.x > 0.5 && k.film.w > 0.5 && (!lean || dist * length(normalize(unproject(u, uv, 0.5)).xz) > 0.65 * u.p4.w)) {  // closer by only water uses it
         float3 l_ = skyView.sample(panorama, float2(0.5, 0.97)).rgb + skyView.sample(panorama, skyUv(normalize(float3(k.sun.x, 0.15, k.sun.z)))).rgb;
         hue = clamp(l_ / max(luma(l_), 1e-5) / float3(0.72, 1.03, 1.45), 0.45, 2.2);
     }
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
-        float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
+        float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist * length(ray_.xz));
         // under water the picture is already fogged: shading past the fog paints black cutouts onto blue
         if (u.p5.w > 0.5) near *= 1 - smoothstep(8.0, 40.0, dist);
         // the raster image already has vanilla lighting: modulate it instead of relighting
@@ -1983,7 +1984,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         c = mix(exact ? vanilla : base, c, near);
     }
     // past the traced distance the sun still has its colour and clouds still shade the land
-    float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist);
+    float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist * length(normalize(unproject(u, uv, 0.5)).xz));
     if (dist >= 0 && far > 0) c = mix(c, toDisplay(toLinear(c) * hue), 0.6 * far);  // closer by, bounce light does this
     if (dist >= 0 && far > 0 && air && k.sky.x > 0.5 && u.sunColor.w > 0.5 && u.p1.y > 0.5) {
         float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));

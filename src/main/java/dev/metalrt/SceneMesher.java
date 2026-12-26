@@ -78,6 +78,7 @@ final class SceneMesher {
     private Map<Long, Integer> sent = new HashMap<>(); // shape versions the native side holds
     private final Map<Long, Mesh> meshes = new HashMap<>();
     private final ArrayDeque<int[]> queue = new ArrayDeque<>();
+    private final List<int[]> waiting = new ArrayList<>(); // in range, but their chunk has not arrived
     private final LongLinkedOpenHashSet stale = new LongLinkedOpenHashSet(); // meshed sections that have changed since
     private final Map<BlockState, Look> looks = new IdentityHashMap<>();
     private final BlockState[] states = new BlockState[4096]; // the section being meshed
@@ -132,6 +133,7 @@ final class SceneMesher {
             meshes.clear();
             far.tiles.clear();
             queue.clear();
+            waiting.clear();
             centre = Long.MIN_VALUE;
             hasScene = false;
             dirty = false;
@@ -148,11 +150,23 @@ final class SceneMesher {
         if (here != centre) {
             centre = here;
             queue.clear();
-            meshes.keySet().removeIf(k -> Math.abs(SectionPos.x(k) - cx) > radius
-                    || Math.abs(SectionPos.z(k) - cz) > radius || Math.abs(SectionPos.y(k) - cy) > radius);
+            waiting.clear();
+            // whole columns stay: dropping by height emptied the scene for anyone flying
+            meshes.keySet().removeIf(k -> Math.abs(SectionPos.x(k) - cx) > radius || Math.abs(SectionPos.z(k) - cz) > radius);
             dirty = true;
         }
-        if (queue.isEmpty()) refill(cx, cy, cz);
+        if (queue.isEmpty()) {
+            waiting.clear();
+            refill(cx, cy, cz);
+        } else if (ticks % 10 == 0) { // chunks that have arrived since go to the head of the queue
+            for (var i = waiting.iterator(); i.hasNext(); ) {
+                int[] s = i.next();
+                if (!level.getChunkSource().hasChunk(s[0], s[2])) continue;
+                i.remove();
+                queue.addFirst(s);
+                unseen = Math.max(unseen, 0) + 1;
+            }
+        }
         for (long end = System.nanoTime() + CHANGED_NANOS; !stale.isEmpty() && System.nanoTime() < end; ) {
             long k = stale.removeFirstLong();
             if (meshes.containsKey(k)) scan(SectionPos.x(k), SectionPos.y(k), SectionPos.z(k));
@@ -162,6 +176,10 @@ final class SceneMesher {
             if (unseen > 0 ? System.nanoTime() > end : meshed >= BUDGET) break;
             int[] s = queue.poll();
             unseen--;
+            if (!world.getChunkSource().hasChunk(s[0], s[2])) {
+                waiting.add(s);
+                continue;
+            }
             if (scan(s[0], s[1], s[2])) meshed++;
         }
         if (farBlocks() > 0) {
@@ -188,7 +206,8 @@ final class SceneMesher {
         List<int[]> all = new ArrayList<>();
         for (int x = -r; x <= r; x++)
             for (int z = -r; z <= r; z++)
-                for (int y = -Math.min(r, 24); y <= Math.min(r, 24); y++) all.add(new int[] { x, y, z });
+                // any world height; refill drops what is outside
+                for (int y = -24; y <= 24; y++) all.add(new int[] { x, y, z });
         all.sort(Comparator.comparingInt(s -> sq(s[0]) + sq(s[1]) + sq(s[2])));
         return all.stream().mapToLong(s -> SectionPos.asLong(s[0], s[1], s[2])).toArray();
     }
@@ -348,8 +367,8 @@ final class SceneMesher {
         dirty = farDirty = false;
         List<Map.Entry<Long, Mesh>> sorted = new ArrayList<>(); // most sections are empty: leave them out of the sort
         for (var e : meshes.entrySet()) if (e.getValue().quads() > 0) sorted.add(e);
-        sorted.sort(Comparator.comparingInt(e -> sq(SectionPos.x(e.getKey()) - cx) + sq(SectionPos.y(e.getKey()) - cy)
-                + sq(SectionPos.z(e.getKey()) - cz)));
+        // by ground distance: reach and the fade are measured that way
+        sorted.sort(Comparator.comparingInt(e -> sq(SectionPos.x(e.getKey()) - cx) + sq(SectionPos.z(e.getKey()) - cz)));
         int total = 0, used = 0;
         for (var e : sorted) {
             if (total + e.getValue().quads() > MAX_QUADS) break;
@@ -369,7 +388,7 @@ final class SceneMesher {
         reach = radius * 16f;
         if (used < sorted.size()) {
             long k = sorted.get(used).getKey();
-            reach = (float) Math.sqrt(sq(SectionPos.x(k) - cx) + sq(SectionPos.y(k) - cy) + sq(SectionPos.z(k) - cz)) * 16;
+            reach = (float) Math.hypot(SectionPos.x(k) - cx, SectionPos.z(k) - cz) * 16;
         }
         if (farUsed > 0) reach = Math.max(reach, farBlocks());
         // corners are nearly all of the data and rarely change: send them only for sections that did
