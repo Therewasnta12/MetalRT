@@ -291,7 +291,10 @@ static bool hitsEntity(primitive_acceleration_structure entities, float3 o, floa
 constant uint CELLS = 1 << 18;  // matches the 512 x 512 threads resolveKernel runs with
 
 static uint cellKey(constant Uniforms& u, float3 p, Hit h) {
-    int3 c = int3(floor(p - h.n * 0.02)) + int3(u.info.yzw);  // the block behind the face
+    float3 q = p - h.n * 0.02;
+    int3 c = int3(floor(q)) + int3(u.info.yzw);  // the block behind the face
+    // tops and bottoms by half blocks: the two treads of a stair are lit differently
+    if (h.face <= 1) c.y = int(floor(q.y * 2)) + 2 * int(u.info.z);
     return uint(c.x & 1023) | uint(c.z & 1023) << 10 | uint(c.y & 511) << 20 | (h.face + 1) << 29;
 }
 
@@ -938,6 +941,11 @@ kernel void traceKernel(constant Uniforms& u [[buffer(0)]], instance_acceleratio
         float index = float(uint(u.camOff.w) % 4096 * uint(stride) + uint(i));
         float3 rd = cosineDir(n, fract(shift + index * float2(0.7548776662, 0.5698402909)));
         Hit h = trace(s, o, rd, 32, SOLID);
+        if (h.hit && h.leaves && dot(h.n, rd) > 0) {  // started inside the leaf block next door, like a log in a canopy
+            float past = h.t + 0.002;
+            h = trace(s, o + rd * past, rd, 32 - past, SOLID);
+            h.t += past;
+        }
         if (h.hit) ao += saturate(1 - h.t / u.p0.z);
         if (bounces == 0) continue;
         if (!h.hit) {
