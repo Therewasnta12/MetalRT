@@ -619,7 +619,7 @@ static float3 molten(float heat) {
 static bool lavaColor(float3 albedo) { return all(abs(albedo - float3(1, 0.345, 0.031)) < 0.02); }  // from Materials
 static bool isLava(float4 geom, float4 mat) { return geom.w >= 0 && length_squared(geom.xyz) > 12 && lavaColor(mat.rgb); }
 
-constant float CELL = 0.375;  // blocks per water simulation cell; 512 cells
+constant float CELL = 0.5;  // blocks per water simulation cell; 512 cells
 
 // simulated surface: x height, y how hard waves pile up (foam). rel is horizontal, from the camera.
 static float2 waveAt(texture2d<float, access::sample> field, constant Uniforms& u, float2 rel) {
@@ -636,7 +636,7 @@ static float3 waveNormal(texture2d<float, access::sample> field, constant Unifor
                           vnoise(w.yx, int2(331, 389), float2(-u.p6.z * 0.6, u.p6.z))) - 0.5;
         grad += r * 0.2 * (1 - dist / 32);
     }
-    grad *= strength * saturate(1 - dist / 96);
+    grad *= strength * saturate(1 - dist / 128);
     return normalize(float3(-grad.x, 1, -grad.y));
 }
 
@@ -779,12 +779,12 @@ struct Surface {
 static bool skipPixel(constant Uniforms& u, Scene s, float2 uv, float d) {
     if (isSky(d)) return true;
     // ground distance: height alone must not switch the effects off
-    if (length(unproject(u, uv, d).xz) <= 0.95 * u.p4.w) return false;
+    if (length(unproject(u, uv, d).xz) <= 0.97 * u.p4.w) return false;
     // water writes no depth: the floor being out of range says nothing about the surface above it
     float3 look = normalize(unproject(u, uv, d));
     Hit top = {};
     if (u.p5.x > 0.5 && u.p2.x > 0.5 && u.p5.w < 0.5 && look.y < 0)
-        top = trace(s, u.camOff.xyz, look, 0.95 * u.p4.w / max(length(look.xz), 0.1), SOLID | WATER);
+        top = trace(s, u.camOff.xyz, look, 0.97 * u.p4.w / max(length(look.xz), 0.1), SOLID | WATER);
     return !(top.hit && top.water);
 }
 
@@ -1310,7 +1310,7 @@ kernel void reflectKernel(constant Uniforms& u [[buffer(0)]], instance_accelerat
 
     float3 n = at.n, v = at.v;
     // far ripples are smaller than a traced pixel: flatten them, or the mirrored shore breaks into squares
-    if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 80));
+    if (water && n.y > 0.9) n = waveNormal(field, u, at.p.xz - u.camOff.xz, at.dist, u.p7.x * saturate(1 - at.dist / 112));
     if (cine.fall.x > 0 && at.n.y > 0.9 && at.rough < 0.3 && at.dist < 24 && aboveRoof(u, roof, at.p) > -0.2)
         n = normalize(n + float3(1, 0, 1) * rings(at.p.xz + u.p6.xy, u.p6.z, cine.fall.x * climate(cine, at.p - u.camOff.xyz).x).xzy * 0.5 * (1 - at.dist / 24));
     if (water && n.y > 0.7) {
@@ -1792,13 +1792,13 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
     r.a *= cloudy;
     // how the sky's light differs in hue from noon's, which is what the raster image was lit with
     float3 hue = 1;
-    if (air && k.sky.x > 0.5 && k.film.w > 0.5 && (!lean || dist * length(normalize(unproject(u, uv, 0.5)).xz) > 0.65 * u.p4.w)) {  // closer by only water uses it
+    if (air && k.sky.x > 0.5 && k.film.w > 0.5 && (!lean || dist * length(normalize(unproject(u, uv, 0.5)).xz) > 0.85 * u.p4.w)) {  // closer by only water uses it
         float3 l_ = skyView.sample(panorama, float2(0.5, 0.97)).rgb + skyView.sample(panorama, skyUv(normalize(float3(k.sun.x, 0.15, k.sun.z)))).rgb;
         hue = clamp(l_ / max(luma(l_), 1e-5) / float3(0.72, 1.03, 1.45), 0.45, 2.2);
     }
     if (surface) {
         // beyond the traced distance there is nothing to hit, and shading fogged terrain draws ghosts in the sky
-        float near = 1 - smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist * length(ray_.xz));
+        float near = 1 - smoothstep(0.85 * u.p4.w, 0.97 * u.p4.w, dist * length(ray_.xz));
         // under water the picture is already fogged: shading past the fog paints black cutouts onto blue
         if (u.p5.w > 0.5) near *= 1 - smoothstep(8.0, 40.0, dist);
         // the raster image already has vanilla lighting: modulate it instead of relighting
@@ -1808,8 +1808,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         float3 wn = float3(0, 1, 0);
         bool waves = !lean && waterPx && u.p5.w < 0.5 && (u.p8.y > 0 || fluids.info.x > 0) && ray_.y < -0.02;
         if (waves) {
-            float fade = saturate(1 - dist / 160);
-            float amp = u.p8.y * saturate(1 - dist / 96), planeY = ray_.y * dist, crash = 0;
+            float fade = saturate(1 - dist / 224);
+            float amp = u.p8.y * saturate(1 - dist / 128), planeY = ray_.y * dist, crash = 0;
             float t = max((planeY + 1.4 * amp) / ray_.y, 0.0), end = (planeY - 0.8 * amp) / ray_.y;
             float2 origin = u.camOff.xz + u.p6.xy;
             float stepT = (end - t) / 12, above = 1.4 * amp;
@@ -1930,8 +1930,8 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
             float light_ = saturate(dot(u.sunColor.rgb, float3(0.333))) * r.a;
             float facing = (dot(wn, u.sunDir.xyz) - u.sunDir.y) * saturate(1 - dist / 320);  // faces toward the sun brighten, backs darken
             c *= mix(float3(1), float3(0.7, 0.85, 0.95), saturate(-ray_.y * 4));  // richer where you look into it
-            c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 96), 0.75, 1.3);
-            c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 96));  // troughs
+            c *= clamp(1 + facing * 0.9 * light_ + height * 0.35 * saturate(1 - dist / 128), 0.75, 1.3);
+            c = mix(c, c * float3(0.35, 0.55, 0.7), saturate(-height * 2.2) * 0.35 * saturate(1 - dist / 128));  // troughs
             c += float3(0.02, 0.12, 0.13) * saturate(height * 3.5) * light_;
             c *= mix(1.0, ringLight, 0.35 + 0.65 * light_);  // rings show by their lit and shaded flanks
         }
@@ -2013,7 +2013,7 @@ kernel void composite(constant Uniforms& u [[buffer(0)]],
         c = mix(exact ? vanilla : base, c, near);
     }
     // past the traced distance the sun still has its colour and clouds still shade the land
-    float far = !surface ? 1 : smoothstep(0.65 * u.p4.w, 0.95 * u.p4.w, dist * length(normalize(unproject(u, uv, 0.5)).xz));
+    float far = !surface ? 1 : smoothstep(0.85 * u.p4.w, 0.97 * u.p4.w, dist * length(normalize(unproject(u, uv, 0.5)).xz));
     if (dist >= 0 && far > 0) c = mix(c, toDisplay(toLinear(c) * hue), 0.6 * far);  // closer by, bounce light does this
     if (dist >= 0 && far > 0 && air && k.sky.x > 0.5 && u.sunColor.w > 0.5 && u.p1.y > 0.5) {
         float strength = 1 - pow(1 - min(u.p1.w, 0.99), max3(u.sunColor.r, u.sunColor.g, u.sunColor.b));

@@ -585,7 +585,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     /** The water simulation grid follows the camera in whole cells; swimmers and boats push on it. */
     private void putWater(ClientLevel level, double eyeX, double eyeZ) {
-        double cell = 0.375;
+        double cell = 0.5;
         long x = (long) Math.floor(eyeX / cell) - 256, z = (long) Math.floor(eyeZ / cell) - 256, now = System.nanoTime();
         put((float) (x * cell - eyeX), (float) (z * cell - eyeZ), Math.clamp(x - waveX, -512, 512), Math.clamp(z - waveZ, -512, 512));
         float dt = Math.min((now - waveTime) / 1e9f, 1 / 30f);
