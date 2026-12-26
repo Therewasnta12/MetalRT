@@ -514,6 +514,11 @@ kernel void roofKernel(constant Uniforms& u [[buffer(0)]], instance_acceleration
     if (renew != 1 && all(int2(was.yz) == column) && (id.x + id.y * 3) % 8 != uint(u.camOff.w) % 8) return;
     float3 o = float3(column.x - origin.x + 0.5, u.camOff.y + 160, column.y - origin.y + 0.5);
     Hit h = trace({accel, quads}, o, float3(0, -1, 0), 512, SOLID | GLASS | WATER);
+    for (int i = 0; i < 4 && h.hit && h.plant; i++) {  // grass is no roof: the rain reaches the ground under it
+        float past = h.t + 0.002;
+        h = trace({accel, quads}, o - float3(0, past, 0), float3(0, -1, 0), 512 - past, SOLID | GLASS | WATER);
+        h.t += past;
+    }
     roof.write(float4(h.hit ? o.y - h.t + u.info.z : -1000, float2(column), 0), id);
 }
 

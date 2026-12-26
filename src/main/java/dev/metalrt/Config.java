@@ -60,6 +60,7 @@ final class Config {
                 "Custom", "Low", "Medium", "High", "Ultra");
         toggle("autoQuality", "Automatic quality", false, "Lowers clouds, fog, rays and bounces to hold the frame rate. Never turns anything on.");
         slider("targetFps", "Frame rate to hold", 30, 120, 60, " fps", "Used by Automatic quality.");
+        toggle("autoScale", "Lower ray resolution in large windows", true, "Above about 1440p, trace one step coarser. Softer effects, much faster fullscreen.");
         choice("renderScale", "Ray resolution", 2, "Quarter is about 3x faster than Half; reflections are softer.", "Full", "Half", "Quarter");
         slider("distance", "Ray tracing distance", 2, 100, 3, " chunks", "Limited by your render distance. High values cost a lot of memory and speed.");
         choice("farRt", "Far terrain ray tracing", 0, "Ray trace MetalRender's far terrain too. Costs memory and speed.",
@@ -70,10 +71,8 @@ final class Config {
                 "Off", "Ambient occlusion", "Bounce light", "Sun shadow", "Reflections", "Normals", "Materials",
                 "Interpolated frame", "Colored lights");
         toggle("emergency", "Emergency Mode", false, "Stops all ray tracing and effects until you switch it off.");
-        toggle("emAuto", "Automatic trigger", true, "On sustained slow frames, or high GPU/CPU load with high memory use.");
+        toggle("emAuto", "Automatic trigger", true, "On sustained slow frames. A busy GPU that keeps up does not count.");
         slider("emFrameMs", "Slow frame time", 25, 200, 60, " ms", "Average frame time that counts as overload.");
-        slider("emLoad", "GPU or CPU load", 50, 100, 90, "%", "Counts only together with the memory limit.");
-        slider("emRam", "Memory limit", 1, 32, 3, " GB", "All of Minecraft, MetalRender included.");
         slider("emSustain", "Trigger after", 2, 30, 5, " s", "");
         slider("emRecover", "Recover after", 10, 300, 30, " s", "Automatic only. A quick relapse keeps it on.");
 

@@ -119,9 +119,7 @@ public class RtGameTest implements FabricClientGameTest {
             context.waitTicks(80);
             shot(context, "emergency-off");
             // the automatic trigger, with limits any running game exceeds
-            Config.set("emRam", 1);
             Config.set("emFrameMs", 25);
-            Config.set("emLoad", 50);
             Config.set("emSustain", 2);
             context.waitTicks(500);
             System.out.println("MetalRT auto trigger engaged: " + MetalRT.AUTO.engaged);

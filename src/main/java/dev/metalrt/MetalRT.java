@@ -100,13 +100,13 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         frames = 0;
         // a frame cap the player chose must not look like slowness
         double slow = Math.max(Config.get("emFrameMs"), 1500.0 / Math.max(limiter.getFramerateLimit(), 1));
-        int gpu = Native.gpuLoad(), limit = Config.get("emLoad");
+        int gpu = Native.gpuLoad();
         double cpu = ManagementFactory.getOperatingSystemMXBean() instanceof OperatingSystemMXBean os
                 ? os.getCpuLoad() * 100 : -1;
-        double load = Math.max(gpu, cpu), gb = Native.memoryBytes() / (double) (1L << 30);
-        boolean full = gb > Config.get("emRam"), was = AUTO.engaged;
-        AUTO.step(seconds, frameMs > slow || load > limit && full,
-                frameMs < slow * 0.75 && !(load > limit - 10 && full), Config.get("emSustain"), Config.get("emRecover"));
+        double gb = Native.memoryBytes() / (double) (1L << 30);
+        boolean was = AUTO.engaged;
+        // only what the player feels counts: a GPU at 100% that keeps up is doing its job
+        AUTO.step(seconds, frameMs > slow, frameMs < slow * 0.75, Config.get("emSustain"), Config.get("emRecover"));
         if (AUTO.engaged == was) return;
         settleUntil = now + 10_000_000_000L; // switching itself costs time: chunks are meshed again
         autoReason = String.format(java.util.Locale.ROOT, "%.0f ms frames, GPU %d%%, CPU %.0f%%, %.1f GB",
@@ -436,7 +436,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         Native.timed("cpu.entities", start);
         Fluids.send(mesher.originX, mesher.originY, mesher.originZ);
         String error = Native.render(context, (long) call(color, "handle"), (long) call(depth, "handle"), uniforms,
-                uniforms.position(), cine.buffer, 1 << Config.get("renderScale"), 1024 << Config.get("shadowRes"),
+                uniforms.position(), cine.buffer, rayDivisor(), 1024 << Config.get("shadowRes"),
                 Config.on("denoiser") ? Config.get("denoise") : 0, Config.on("reflDenoise"),
                 Config.on("bloom"), aaMode(), Config.on("frameGen") || Config.get("debug") == 7, shader,
                 new int[] {0, 2, 1}[Config.get("sunRes")]);
@@ -447,11 +447,19 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
         if (error != null) fail(error);
     }
 
+    /** Ray cost grows with the window: past about 1440p a step coarser keeps it in hand. */
+    private static int rayDivisor() {
+        int divisor = 1 << Config.get("renderScale");
+        var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        return Config.on("autoScale") && (long) target.width * target.height > 3_800_000 ? divisor * 2 : divisor;
+    }
+
     private ClientLevel prevLevel;
     private double prevSun;
 
     private void fillUniforms(FrameContext ctx, ClientLevel level) {
-        viewProj.set(ctx.projection()).mul(new Matrix4f().set(ctx.modelView()));
+        // not ctx.projection(): that lacks bobbing, hurt tilt and jitter, which the terrain is drawn with
+        viewProj.set(cine.projection).mul(new Matrix4f().set(ctx.modelView()));
         uniforms.clear();
         // View bobbing moves the eye inside the matrix: find where the rays really start, or effects slide as you walk.
         var eye = new Matrix4f(viewProj).invert().transform(new org.joml.Vector4f(0, 0, 1, 0));
@@ -584,7 +592,7 @@ public class MetalRT implements ClientModInitializer, ShaderHost {
 
     /** The water simulation grid follows the camera in whole cells; swimmers and boats push on it. */
     private void putWater(ClientLevel level, double eyeX, double eyeZ) {
-        double cell = 0.375;
+        double cell = 0.5;
         long x = (long) Math.floor(eyeX / cell) - 256, z = (long) Math.floor(eyeZ / cell) - 256, now = System.nanoTime();
         put((float) (x * cell - eyeX), (float) (z * cell - eyeZ), Math.clamp(x - waveX, -512, 512), Math.clamp(z - waveZ, -512, 512));
         float dt = Math.min((now - waveTime) / 1e9f, 1 / 30f);

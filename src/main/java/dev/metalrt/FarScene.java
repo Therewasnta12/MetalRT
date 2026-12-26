@@ -119,6 +119,7 @@ final class FarScene {
                 int light = block.getLightEmission();
                 int color = Materials.color(name, block.getMapColor(level, BlockPos.ZERO).col, light);
                 int props = Materials.props(name, water, light);
+                if (water) props = SceneMesher.sloped(props, null);  // far water is level
                 float y = top[i] - (water ? 0.11f : 0);
                 for (Direction dir : Direction.values()) {
                     if (dir == Direction.DOWN || water && dir != Direction.UP) continue; // water is a surface, never a wall
