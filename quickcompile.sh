@@ -1,5 +1,3 @@
-
-cat > quickcompile.sh <<'EOF'
 #!/bin/bash
 
 MESSAGES=(
