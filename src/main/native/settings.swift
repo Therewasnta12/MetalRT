@@ -4,7 +4,7 @@ import SwiftUI
 
 struct Setting: Decodable, Identifiable {
     let section, key, label, unit, help: String
-    let min, max: Int
+    let min, max, def: Int
     var value: Int
     let names: [String]?
     var id: String { key }
@@ -43,6 +43,14 @@ struct Row: View {
 
     var body: some View {
         LabeledContent {
+            // always laid out, so the control does not jump when it appears
+            Button { set(setting.def) } label: { Image(systemName: "arrow.uturn.backward") }
+                .buttonStyle(.borderless)
+                .help("Reset to original value")
+                .accessibilityLabel("Reset \(setting.label)")
+                .opacity(setting.value == setting.def ? 0 : 1)
+                .disabled(setting.value == setting.def)
+                .accessibilityHidden(setting.value == setting.def)
             if let names = setting.names {
                 Picker(setting.label, selection: Binding(get: { setting.value }, set: set)) {
                     ForEach(names.indices, id: \.self) { Text(names[$0]).tag($0) }
