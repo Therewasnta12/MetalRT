@@ -1,9 +1,9 @@
-# MetalRT
+# MetalRTS
 
-**MetalRT** is a Ray Tracer that uses MetalRender rendering backend for Minecraft.
+**MetalRTS** is a Ray Tracer that uses MetalRender rendering backend for Minecraft.
 It uses **Apple's Metal Graphics API** to provide a custom Ray Tracing backend on Mac.
 
-**DISCLAIMER: MetalRT is not affiliated with, endorsed by, or associated/tied with Apple Inc. "Metal" refers to the standard Apple Metal graphics API, used under standard developer terms.
+**DISCLAIMER: MetalRTS is not affiliated with, endorsed by, or associated/tied with Apple Inc. "Metal" refers to the standard Apple Metal graphics API, used under standard developer terms.
 
 ## Dependencies
 
